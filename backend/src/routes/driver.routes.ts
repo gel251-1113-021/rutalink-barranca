@@ -1,15 +1,11 @@
 import { Router, Request, Response } from 'express';
-import { Pool } from 'pg';
+import { dbPool as pool } from '../config/db.js';
 import dotenv from 'dotenv';
 import { io } from '../server.js';
 import { supabase } from '../config/supabase.js';
 
 dotenv.config();
 
-const pool = new Pool({
-  connectionString: process.env.DATABASE_URL,
-  ssl: { rejectUnauthorized: false }
-});
 
 const router = Router();
 

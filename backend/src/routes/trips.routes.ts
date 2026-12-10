@@ -1,7 +1,7 @@
 import { Router, Request, Response } from 'express';
 import { z } from 'zod';
 import { AuthenticatedRequest, requireAuth } from '../middleware/auth.js';
-import { Pool } from 'pg';
+import { dbPool as pool } from '../config/db.js';
 import { io } from '../server.js';
 import dotenv from 'dotenv';
 import { supabase } from '../config/supabase.js';
@@ -9,10 +9,6 @@ import { EmailService } from '../services/email.service.js';
 
 dotenv.config();
 
-const pool = new Pool({
-  connectionString: process.env.DATABASE_URL,
-  ssl: { rejectUnauthorized: false }
-});
 
 const router = Router();
 

@@ -1,15 +1,11 @@
 import { EmailService } from '../services/email.service.js';
 import { Router, Request, Response } from 'express';
-import { Pool } from 'pg';
+import { dbPool as pool } from '../config/db.js';
 import dotenv from 'dotenv';
 import { supabase } from '../config/supabase.js';
 
 dotenv.config();
 
-const pool = new Pool({
-  connectionString: process.env.DATABASE_URL,
-  ssl: { rejectUnauthorized: false }
-});
 
 const router = Router();
 
@@ -227,14 +223,6 @@ router.get('/vehicles', async (_req: Request, res: Response): Promise<void> => {
       res.json({ vehicles: [] });
     }
   }
-});
-
-// Endpoint de verificación inmediata de salida SMTP
-router.get('/test-email', async (req: Request, res: Response): Promise<void> => {
-  const to = String(req.query.to || 'matosangel444@gmail.com');
-  const code = Math.floor(100000 + Math.random() * 900000).toString();
-  const ok = await EmailService.sendOtpEmail(to, code, 'recovery');
-  res.json({ to, code, sent: ok, timestamp: new Date().toISOString() });
 });
 
 export default router;

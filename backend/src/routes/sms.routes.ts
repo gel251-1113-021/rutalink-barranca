@@ -1,13 +1,9 @@
 import { Router, Request, Response } from 'express';
-import { Pool } from 'pg';
+import { dbPool as pool } from '../config/db.js';
 import dotenv from 'dotenv';
 
 dotenv.config();
 
-const pool = new Pool({
-  connectionString: process.env.DATABASE_URL,
-  ssl: { rejectUnauthorized: false }
-});
 
 // Cache in-memory para resiliencia en caso de latencia de red
 const inMemorySmsLogs: any[] = [];

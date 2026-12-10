@@ -14,6 +14,8 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { UserRole } from '../types';
+import { subscribeToWebPush, sendTestPush } from '../lib/pushClient';
+import { useMapStore } from '../store/useMapStore';
 
 interface ProfileModalProps {
   isOpen: boolean;
@@ -31,6 +33,7 @@ const ROLE_OPTIONS: Array<{ value: UserRole; label: string }> = [
 
 export default function ProfileModal({ isOpen, onClose }: ProfileModalProps) {
   const { user, profile, updateProfile, logout, deleteAccount } = useAuth();
+  const activeProvince = useMapStore((s) => s.activeProvince);
 
   const [fullName, setFullName] = useState('');
   const [phone, setPhone] = useState('');
@@ -88,12 +91,18 @@ export default function ProfileModal({ isOpen, onClose }: ProfileModalProps) {
   };
 
   const handleEnablePush = async () => {
-    if (typeof window === 'undefined' || !('Notification' in window)) return;
-    const perm = await Notification.requestPermission();
-    setPushStatus(perm);
-    if (perm === 'granted') {
-      setFeedback({ type: 'ok', text: 'Notificaciones activadas en este dispositivo.' });
+    setFeedback(null);
+    const res = await subscribeToWebPush(activeProvince.ubigeo);
+    if (typeof window !== 'undefined' && 'Notification' in window) {
+      setPushStatus(Notification.permission);
     }
+    setFeedback({ type: res.ok ? 'ok' : 'err', text: res.message });
+  };
+
+  const handleTestPush = async () => {
+    setFeedback(null);
+    const res = await sendTestPush(activeProvince.ubigeo);
+    setFeedback({ type: res.ok ? 'ok' : 'err', text: res.message });
   };
 
   const handleLogout = async () => {
@@ -225,9 +234,18 @@ export default function ProfileModal({ isOpen, onClose }: ProfileModalProps) {
               </div>
             </div>
             {pushStatus === 'granted' ? (
-              <span className="px-3 py-1.5 rounded-lg bg-brand/10 text-brand text-xs font-bold shrink-0">
-                Activas
-              </span>
+              <div className="flex items-center gap-2 shrink-0">
+                <span className="px-3 py-1.5 rounded-lg bg-brand/10 text-brand text-xs font-bold">
+                  Activas
+                </span>
+                <button
+                  type="button"
+                  onClick={handleTestPush}
+                  className="h-9 px-3 rounded-lg bg-surface border border-line text-xs font-semibold text-ink hover:bg-canvas"
+                >
+                  Probar
+                </button>
+              </div>
             ) : (
               <button
                 type="button"

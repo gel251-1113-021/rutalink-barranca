@@ -1,16 +1,12 @@
 import { Router, Response } from 'express';
 import { z } from 'zod';
 import { AuthenticatedRequest, requireAuth } from '../middleware/auth.js';
-import { Pool } from 'pg';
+import { dbPool as pool } from '../config/db.js';
 import { io } from '../server.js';
 import dotenv from 'dotenv';
 
 dotenv.config();
 
-const pool = new Pool({
-  connectionString: process.env.DATABASE_URL,
-  ssl: { rejectUnauthorized: false }
-});
 
 const router = Router();
 

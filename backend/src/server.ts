@@ -16,52 +16,90 @@ import analyticsRoutes from './routes/analytics.routes.js';
 import chatRoutes from './routes/chat.routes.js';
 import dropoffRoutes from './routes/dropoff.routes.js';
 import driverRoutes from './routes/driver.routes.js';
+import pushRoutes from './routes/push.routes.js';
+import reportsRoutes from './routes/reports.routes.js';
 import { initializeSockets } from './sockets/index.js';
+import { attachProvinceContext } from './middleware/province.js';
+import { checkDatabaseHealth } from './config/db.js';
+import { EmailService } from './services/email.service.js';
+import { PushService } from './services/push.service.js';
 
 dotenv.config();
 
 const app = express();
 const server = http.createServer(app);
 
-app.use(helmet({
-  crossOriginResourcePolicy: { policy: 'cross-origin' }
-}));
+const allowedOrigins = (
+  process.env.CORS_ORIGIN ||
+  'http://localhost:3000,https://rutalink-barranca.vercel.app,https://rutalink.app,https://www.rutalink.app'
+)
+  .split(',')
+  .map((o) => o.trim())
+  .filter(Boolean);
 
-app.use(cors({
-  origin: (origin, callback) => {
-    callback(null, true);
-  },
-  credentials: true
-}));
+app.use(
+  helmet({
+    crossOriginResourcePolicy: { policy: 'cross-origin' },
+  })
+);
 
-app.use(express.json());
+app.use(
+  cors({
+    origin: (origin, callback) => {
+      if (!origin) return callback(null, true);
+      if (allowedOrigins.includes(origin) || origin.endsWith('.vercel.app')) {
+        return callback(null, true);
+      }
+      return callback(null, false);
+    },
+    credentials: true,
+  })
+);
 
-// Socket.io para tiempo real
+app.use(express.json({ limit: '2mb' }));
+
+// Socket.io para tiempo real multi-provincia
 export const io = new SocketIOServer(server, {
   cors: {
-    origin: '*',
-    methods: ['GET', 'POST']
-  }
+    origin: (origin, callback) => {
+      if (!origin || allowedOrigins.includes(origin) || origin.endsWith('.vercel.app')) {
+        return callback(null, true);
+      }
+      return callback(null, false);
+    },
+    methods: ['GET', 'POST'],
+    credentials: true,
+  },
 });
 
 initializeSockets(io);
 
-// Health check
-const handleHealth = (_req: express.Request, res: express.Response) => {
-  res.status(200).json({
-    status: 'healthy',
-    system: 'RutaLink Backend API',
-    scope: 'Provincia de Barranca / UNAB',
-    sprint: 'Sprint 5 (Producción, Rutas Geográficas WGS84, Alta Disponibilidad)',
-    timestamp: new Date().toISOString()
+// Health check enriquecido (para UptimeRobot y diagnóstico)
+const handleHealth = async (_req: express.Request, res: express.Response) => {
+  const dbOk = await checkDatabaseHealth();
+  res.status(dbOk ? 200 : 503).json({
+    status: dbOk ? 'healthy' : 'degraded',
+    system: 'RutaLink Perú Backend V2',
+    scope: '196 Provincias del Perú (UBIGEO dinámico)',
+    services: {
+      database: dbOk ? 'ok' : 'error',
+      emailResend: EmailService.isConfigured() ? 'configured' : 'missing_key',
+      webPushVapid: PushService.getPublicKey() ? 'configured' : 'missing_key',
+    },
+    timestamp: new Date().toISOString(),
   });
 };
 
 app.get('/health', handleHealth);
 app.get('/api/health', handleHealth);
 
+// Contexto provincial dinámico (X-Province-Id / ?ubigeo=) en toda la API
+app.use('/api', attachProvinceContext);
+
 // Rutas API
 app.use('/api/auth', authRoutes);
+app.use('/api/push', pushRoutes);
+app.use('/api/reports', reportsRoutes);
 app.use('/api', publicRoutes);
 app.use('/api/dispatcher', dispatcherRoutes);
 app.use('/api/groups', groupRoutes);
@@ -74,14 +112,17 @@ app.use('/api/chat', chatRoutes);
 app.use('/api/dropoffs', dropoffRoutes);
 app.use('/api/driver', driverRoutes);
 
+// Manejador global de errores
+app.use((err: Error, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  console.error('[Unhandled API Error]:', err.message);
+  res.status(500).json({ error: 'Error interno del servidor.' });
+});
+
 const PORT = process.env.PORT || 5000;
 
 if (process.env.NODE_ENV !== 'test') {
   server.listen(PORT, () => {
-    console.log(`===================================================`);
-    console.log(` [RutaLink API] Servidor activo en puerto ${PORT}`);
-    console.log(` [RutaLink S3] WebSockets, Rutas OSRM y Acuerdos 1a1`);
-    console.log(`===================================================`);
+    console.log(`[RutaLink V2 API] Servidor activo en puerto ${PORT} | 196 Provincias Perú`);
   });
 }
 

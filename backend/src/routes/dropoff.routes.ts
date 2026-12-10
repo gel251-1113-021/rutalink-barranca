@@ -1,5 +1,5 @@
 import { Router, Request, Response } from 'express';
-import { Pool } from 'pg';
+import { dbPool as pool } from '../config/db.js';
 import dotenv from 'dotenv';
 import { io } from '../server.js';
 import { requireAuth, AuthenticatedRequest } from '../middleware/auth.js';
@@ -9,11 +9,6 @@ dotenv.config();
 
 let isPoolAvailable = Boolean(process.env.DATABASE_URL);
 
-const pool = new Pool({
-  connectionString: process.env.DATABASE_URL,
-  ssl: { rejectUnauthorized: false },
-  connectionTimeoutMillis: 2000
-});
 
 const router = Router();
 

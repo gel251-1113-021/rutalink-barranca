@@ -22,6 +22,7 @@ export const metadata: Metadata = {
   title: 'RutaLink Perú — Mapas Provinciales y Movilidad en Tiempo Real',
   description:
     'Plataforma peruana de mapas provinciales (196 provincias UBIGEO), navegación, Plus Codes y movilidad comunitaria segura.',
+  manifest: '/manifest.json',
 };
 
 export const viewport: Viewport = {

@@ -1,0 +1,12 @@
+{
+  "name": "RutaLink Perú — Mapas Provinciales y Movilidad",
+  "short_name": "RutaLink",
+  "description": "Plataforma peruana de mapas provinciales (196 provincias UBIGEO) y movilidad comunitaria segura.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#F7F7F5",
+  "theme_color": "#0D7A5F",
+  "orientation": "portrait-primary",
+  "lang": "es-PE",
+  "categories": ["navigation", "travel", "utilities"]
+}

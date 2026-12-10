@@ -1,347 +1,344 @@
 import { Server as SocketIOServer, Socket } from 'socket.io';
 import { supabase } from '../config/supabase.js';
-import { Pool } from 'pg';
-import dotenv from 'dotenv';
+import { dbPool } from '../config/db.js';
+import { PushService } from '../services/push.service.js';
 
-dotenv.config();
-
-const pool = new Pool({
-  connectionString: process.env.DATABASE_URL,
-  ssl: { rejectUnauthorized: false }
-});
-
-// Memoria de control de throttling GPS: { vehicleId: { lastTime: number, lat: number, lng: number } }
 const gpsThrottlingCache = new Map<string, { lastTime: number; lat: number; lng: number }>();
 
-// Presencia simultánea en tiempo real de todos los usuarios (Choferes y Pasajeros transmitiendo)
 export interface LiveUserPresence {
   userId: string;
   userName: string;
   role: 'PASAJERO' | 'CONDUCTOR';
+  ubigeo: string;
   lat: number;
   lng: number;
   heading?: number;
   driverStatus?: 'DISPONIBLE' | 'PAUSA';
   plate?: string;
   brandModel?: string;
-  phone?: string;
   vehicleType?: string;
   socketId: string;
   lastSeen: number;
 }
 
 const liveUsersPresence = new Map<string, LiveUserPresence>();
+const UBIGEO_REGEX = /^\d{4}$/;
+
+function getProvincePresence(ubigeo: string): LiveUserPresence[] {
+  return Array.from(liveUsersPresence.values()).filter((u) => u.ubigeo === ubigeo);
+}
 
 export function initializeSockets(io: SocketIOServer): void {
+  // Autenticación JWT real en el handshake del socket
   io.use(async (socket: Socket, next) => {
     const token = socket.handshake.auth?.token;
-    if (token) {
+    if (typeof token === 'string' && token.length > 10) {
       try {
         const { data: { user }, error } = await supabase.auth.getUser(token);
         if (!error && user) {
           socket.data.user = {
             id: user.id,
-            email: user.email,
-            role: user.user_metadata?.active_role || 'PASAJERO'
+            email: user.email || '',
+            role: user.user_metadata?.active_role || 'PASAJERO',
           };
         }
-      } catch (e) {
-        // Invitado
+      } catch {
+        // Invitado en modo solo lectura
       }
     }
     next();
   });
 
   io.on('connection', (socket: Socket) => {
-    const handshakeUserId = socket.data.user?.id || (socket.handshake.auth?.userId as string | undefined);
-    if (handshakeUserId) {
-      socket.join(`user_${handshakeUserId}`);
-      socket.data.userId = handshakeUserId;
+    const authUserId: string | undefined = socket.data.user?.id;
+    const initialUbigeo =
+      typeof socket.handshake.auth?.ubigeo === 'string' &&
+      UBIGEO_REGEX.test(socket.handshake.auth.ubigeo)
+        ? socket.handshake.auth.ubigeo
+        : '1502';
+
+    socket.data.ubigeo = initialUbigeo;
+    socket.join(`province_${initialUbigeo}`);
+
+    // Solo usuarios autenticados con JWT válido entran a su sala privada
+    if (authUserId) {
+      socket.join(`user_${authUserId}`);
     }
 
-    socket.join('barranca_live_map');
+    socket.emit('user_presence_updated', getProvincePresence(initialUbigeo));
 
-    // Enviar al recién conectado el snapshot de todos los usuarios transmitiendo simultáneamente
-    socket.emit('user_presence_updated', Array.from(liveUsersPresence.values()));
-
-    // Registro explícito del cliente para garantizar sala privada user_{userId}
-    socket.on('register_user', (data: { userId: string; role?: string; name?: string }) => {
-      if (data?.userId) {
-        socket.data.userId = data.userId;
-        socket.data.userName = data.name;
-        socket.data.role = data.role;
-        socket.join(`user_${data.userId}`);
+    // Cambio dinámico de provincia (transición multi-provincia en el día)
+    socket.on('join_province', (ubigeo: string) => {
+      if (typeof ubigeo !== 'string' || !UBIGEO_REGEX.test(ubigeo)) return;
+      const prev = socket.data.ubigeo;
+      if (prev && prev !== ubigeo) {
+        socket.leave(`province_${prev}`);
       }
-    });
-
-    // 0. Inicio de transmisión en vivo simultánea de cualquier usuario (Conductor o Pasajero)
-    socket.on('user_start_broadcast', (presence: {
-      userId: string;
-      userName: string;
-      role: 'PASAJERO' | 'CONDUCTOR';
-      lat: number;
-      lng: number;
-      heading?: number;
-      driverStatus?: 'DISPONIBLE' | 'PAUSA';
-      plate?: string;
-      brandModel?: string;
-      phone?: string;
-      vehicleType?: string;
-    }) => {
-      if (!presence.userId || isNaN(presence.lat) || isNaN(presence.lng)) return;
-
-      const record: LiveUserPresence = {
-        ...presence,
-        socketId: socket.id,
-        lastSeen: Date.now()
-      };
-      liveUsersPresence.set(presence.userId, record);
-      socket.data.userId = presence.userId;
-
-      // Notificar a todos en el mapa provincial
-      io.to('barranca_live_map').emit('user_presence_updated', Array.from(liveUsersPresence.values()));
-    });
-
-    // Actualización continua de posición en vivo
-    socket.on('user_update_coords', (data: {
-      userId: string;
-      lat: number;
-      lng: number;
-      heading?: number;
-      driverStatus?: 'DISPONIBLE' | 'PAUSA';
-    }) => {
-      if (!data.userId || isNaN(data.lat) || isNaN(data.lng)) return;
-
-      const existing = liveUsersPresence.get(data.userId);
-      if (existing) {
-        existing.lat = data.lat;
-        existing.lng = data.lng;
-        if (data.heading !== undefined) existing.heading = data.heading;
-        if (data.driverStatus) existing.driverStatus = data.driverStatus;
-        existing.lastSeen = Date.now();
-        liveUsersPresence.set(data.userId, existing);
-
-        io.to('barranca_live_map').emit('user_presence_single_moved', existing);
-      }
-    });
-
-    // Detener transmisión en vivo
-    socket.on('user_stop_broadcast', (data: { userId: string }) => {
-      if (data?.userId) {
-        liveUsersPresence.delete(data.userId);
-        io.to('barranca_live_map').emit('user_presence_removed', { userId: data.userId });
-      }
-    });
-
-    // 1. Unirse a sala efímera de viaje o grupo
-    socket.on('join_trip', (tripId: string) => {
-      socket.join(`trip_${tripId}`);
+      socket.data.ubigeo = ubigeo;
+      socket.join(`province_${ubigeo}`);
+      socket.emit('user_presence_updated', getProvincePresence(ubigeo));
     });
 
     socket.on('join_group', (groupId: string) => {
-      socket.join(`group_${groupId}`);
+      if (typeof groupId === 'string' && groupId.length > 0) {
+        socket.join(`group_${groupId}`);
+      }
     });
 
-    // 2. Tracking GPS del Conductor con THROTTLING (5 seg / > 15m)
-    socket.on('driver_gps_update', async (data: { vehicleId: string; lat: number; lng: number; heading?: number }) => {
-      if (!data.vehicleId || isNaN(data.lat) || isNaN(data.lng)) return;
+    socket.on('join_trip', (tripId: string) => {
+      if (authUserId && typeof tripId === 'string' && tripId.length > 0) {
+        socket.join(`trip_${tripId}`);
+      }
+    });
 
-      const now = Date.now();
-      const prev = gpsThrottlingCache.get(data.vehicleId);
+    // Presencia GPS en vivo (solo usuario autenticado; usa su authUserId real, nunca suplantable)
+    socket.on(
+      'user_start_broadcast',
+      (presence: {
+        userName: string;
+        role: 'PASAJERO' | 'CONDUCTOR';
+        ubigeo?: string;
+        lat: number;
+        lng: number;
+        heading?: number;
+        driverStatus?: 'DISPONIBLE' | 'PAUSA';
+        plate?: string;
+        brandModel?: string;
+        vehicleType?: string;
+      }) => {
+        if (!authUserId || isNaN(presence.lat) || isNaN(presence.lng)) return;
+        const ubigeo =
+          presence.ubigeo && UBIGEO_REGEX.test(presence.ubigeo)
+            ? presence.ubigeo
+            : socket.data.ubigeo || '1502';
 
-      let shouldBroadcast = false;
+        const record: LiveUserPresence = {
+          ...presence,
+          userId: authUserId,
+          ubigeo,
+          socketId: socket.id,
+          lastSeen: Date.now(),
+        };
+        liveUsersPresence.set(authUserId, record);
+        io.to(`province_${ubigeo}`).emit('user_presence_updated', getProvincePresence(ubigeo));
+      }
+    );
 
-      if (!prev) {
-        shouldBroadcast = true;
-      } else {
-        const timeDiff = (now - prev.lastTime) / 1000; // segundos
-        // Distancia aproximada en metros
-        const latDiff = Math.abs(data.lat - prev.lat) * 111320;
-        const lngDiff = Math.abs(data.lng - prev.lng) * 111320 * Math.cos((data.lat * Math.PI) / 180);
-        const distMeters = Math.sqrt(latDiff * latDiff + lngDiff * lngDiff);
+    socket.on(
+      'user_update_coords',
+      (data: { lat: number; lng: number; heading?: number; ubigeo?: string; driverStatus?: 'DISPONIBLE' | 'PAUSA' }) => {
+        if (!authUserId || isNaN(data.lat) || isNaN(data.lng)) return;
+        const existing = liveUsersPresence.get(authUserId);
+        if (!existing) return;
 
-        // Throttling: al menos 5 segundos transcurridos O más de 15 metros desplazados
-        if (timeDiff >= 5 || distMeters >= 15) {
-          shouldBroadcast = true;
+        const prevUbigeo = existing.ubigeo;
+        const nextUbigeo =
+          data.ubigeo && UBIGEO_REGEX.test(data.ubigeo) ? data.ubigeo : prevUbigeo;
+
+        existing.lat = data.lat;
+        existing.lng = data.lng;
+        existing.ubigeo = nextUbigeo;
+        if (data.heading !== undefined) existing.heading = data.heading;
+        if (data.driverStatus) existing.driverStatus = data.driverStatus;
+        existing.lastSeen = Date.now();
+        liveUsersPresence.set(authUserId, existing);
+
+        if (prevUbigeo !== nextUbigeo) {
+          io.to(`province_${prevUbigeo}`).emit('user_presence_removed', { userId: authUserId });
+          io.to(`province_${nextUbigeo}`).emit('user_presence_updated', getProvincePresence(nextUbigeo));
+        } else {
+          io.to(`province_${nextUbigeo}`).emit('user_presence_single_moved', existing);
         }
       }
+    );
 
-      if (shouldBroadcast) {
+    socket.on('user_stop_broadcast', () => {
+      if (!authUserId) return;
+      const existing = liveUsersPresence.get(authUserId);
+      if (existing) {
+        liveUsersPresence.delete(authUserId);
+        io.to(`province_${existing.ubigeo}`).emit('user_presence_removed', { userId: authUserId });
+      }
+    });
+
+    // Tracking GPS de vehículo con throttling (5s / >15m) + verificación de propiedad (owner_id)
+    socket.on(
+      'driver_gps_update',
+      async (data: { vehicleId: string; lat: number; lng: number; heading?: number; ubigeo?: string }) => {
+        if (!authUserId || !data.vehicleId || isNaN(data.lat) || isNaN(data.lng)) return;
+
+        const now = Date.now();
+        const prev = gpsThrottlingCache.get(data.vehicleId);
+        let shouldBroadcast = !prev;
+
+        if (prev) {
+          const timeDiff = (now - prev.lastTime) / 1000;
+          const latDiff = Math.abs(data.lat - prev.lat) * 111320;
+          const lngDiff = Math.abs(data.lng - prev.lng) * 111320 * Math.cos((data.lat * Math.PI) / 180);
+          const distMeters = Math.sqrt(latDiff * latDiff + lngDiff * lngDiff);
+          if (timeDiff >= 5 || distMeters >= 15) shouldBroadcast = true;
+        }
+
+        if (!shouldBroadcast) return;
         gpsThrottlingCache.set(data.vehicleId, { lastTime: now, lat: data.lat, lng: data.lng });
 
-        // Actualizar en base de datos
+        const ubigeo =
+          data.ubigeo && UBIGEO_REGEX.test(data.ubigeo)
+            ? data.ubigeo
+            : socket.data.ubigeo || '1502';
+
         try {
-          const client = await pool.connect();
-          try {
-            await client.query(`
-              UPDATE public.vehicles
-              SET current_location = ST_SetSRID(ST_MakePoint($1, $2), 4326),
-                  current_heading = $3,
-                  last_location_update = NOW()
-              WHERE id = $4;
-            `, [data.lng, data.lat, data.heading || null, data.vehicleId]);
-          } finally {
-            client.release();
+          const updated = await dbPool.query(
+            `
+            UPDATE public.vehicles
+            SET current_location = ST_SetSRID(ST_MakePoint($1, $2), 4326),
+                current_heading = $3,
+                ubigeo_prov = $4,
+                last_location_update = NOW()
+            WHERE id = $5 AND owner_id = $6
+            RETURNING id;
+            `,
+            [data.lng, data.lat, data.heading || null, ubigeo, data.vehicleId, authUserId]
+          );
+
+          if (updated.rowCount && updated.rowCount > 0) {
+            io.to(`province_${ubigeo}`).emit('vehicle_moved', {
+              vehicleId: data.vehicleId,
+              latitude: data.lat,
+              longitude: data.lng,
+              heading: data.heading || 0,
+              ubigeo,
+              updatedAt: new Date().toISOString(),
+            });
           }
         } catch (e) {
           console.error('[Socket GPS Update Error]:', e);
         }
-
-        // Broadcast a todos los usuarios en el mapa con interpolación suave
-        io.to('barranca_live_map').emit('vehicle_moved', {
-          vehicleId: data.vehicleId,
-          latitude: data.lat,
-          longitude: data.lng,
-          heading: data.heading || 0,
-          updatedAt: new Date().toISOString()
-        });
       }
-    });
+    );
 
-    // 3. Control Táctil de Cabina en Vivo (< 1 seg)
+    // Control táctil de cabina en vivo (verificando owner_id)
     socket.on('toggle_cabin_seat', async (data: { vehicleId: string; seatLayout: any[] }) => {
-      if (!data.vehicleId || !data.seatLayout) return;
+      if (!authUserId || !data.vehicleId || !Array.isArray(data.seatLayout)) return;
+      const ubigeo = socket.data.ubigeo || '1502';
 
       try {
-        const client = await pool.connect();
-        try {
-          await client.query(`
-            UPDATE public.vehicles
-            SET seat_layout = $1::jsonb,
-                last_location_update = NOW()
-            WHERE id = $2;
-          `, [JSON.stringify(data.seatLayout), data.vehicleId]);
-        } finally {
-          client.release();
-        }
+        const updated = await dbPool.query(
+          `
+          UPDATE public.vehicles
+          SET seat_layout = $1::jsonb,
+              last_location_update = NOW()
+          WHERE id = $2 AND owner_id = $3
+          RETURNING id;
+          `,
+          [JSON.stringify(data.seatLayout), data.vehicleId, authUserId]
+        );
 
-        // Sincronizar instantáneamente a los pasajeros
-        io.to('barranca_live_map').emit('cabin_seat_updated', {
-          vehicleId: data.vehicleId,
-          seatLayout: data.seatLayout,
-          updatedAt: new Date().toISOString()
-        });
+        if (updated.rowCount && updated.rowCount > 0) {
+          io.to(`province_${ubigeo}`).emit('cabin_seat_updated', {
+            vehicleId: data.vehicleId,
+            seatLayout: data.seatLayout,
+            updatedAt: new Date().toISOString(),
+          });
+        }
       } catch (e) {
         console.error('[Socket Seat Toggle Error]:', e);
       }
     });
 
-    // 4. Señal "Estoy esperando aquí" hacia los choferes (con lectura por voz)
-    socket.on('passenger_waiting_alert', (data: { stopName: string; lat: number; lng: number; passengerName: string }) => {
-      io.to('barranca_live_map').emit('passenger_waiting_signal', {
-        ...data,
-        speechText: `Atención conductor: Pasajero esperando en ${data.stopName}`,
-        timestamp: new Date().toISOString()
+    // Solicitud de carrera en la provincia activa
+    socket.on(
+      'ride_request_broadcast',
+      (data: {
+        passengerName: string;
+        origin: string;
+        destination: string;
+        proposedFare: string;
+        passengerCount: number;
+        hasLuggage: boolean;
+        driverId?: string;
+      }) => {
+        if (!authUserId) return;
+        const ubigeo = socket.data.ubigeo || '1502';
+        const payload = {
+          ...data,
+          passengerId: authUserId,
+          ubigeo,
+          requestId: `ride_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
+          createdAt: new Date().toISOString(),
+        };
+
+        if (data.driverId) {
+          io.to(`user_${data.driverId}`).emit('ride_request_incoming', payload);
+          PushService.sendToUser(data.driverId, {
+            title: 'Nueva solicitud de carrera',
+            body: `${data.origin} → ${data.destination} (S/ ${data.proposedFare})`,
+            url: '/',
+            tag: payload.requestId,
+            ubigeo,
+          }).catch(() => null);
+        } else {
+          io.to(`province_${ubigeo}`).emit('ride_request_incoming', payload);
+        }
+      }
+    );
+
+    // Respuesta del conductor al pasajero + Web Push inmediato
+    socket.on(
+      'ride_response_from_driver',
+      (data: {
+        requestId: string;
+        passengerId: string;
+        driverName: string;
+        plate: string;
+        brandModel: string;
+        status: 'ACCEPTED' | 'COUNTER_OFFER' | 'REJECTED';
+        offeredFare: string;
+      }) => {
+        if (!authUserId || !data.passengerId) return;
+        const payload = {
+          ...data,
+          driverId: authUserId,
+          timestamp: new Date().toISOString(),
+        };
+        io.to(`user_${data.passengerId}`).emit('ride_response_received', payload);
+
+        if (data.status === 'ACCEPTED' || data.status === 'COUNTER_OFFER') {
+          PushService.sendToUser(data.passengerId, {
+            title: data.status === 'ACCEPTED' ? 'Conductor aceptó tu carrera' : 'Nueva contraoferta de pasaje',
+            body: `${data.driverName} (${data.plate}) · Tarifa S/ ${data.offeredFare}`,
+            url: '/',
+            tag: data.requestId,
+          }).catch(() => null);
+        }
+      }
+    );
+
+    // Mensajería en sala grupal (autenticada)
+    socket.on('send_group_message', (data: { groupId: string; message: any }) => {
+      if (!authUserId || !data.groupId || !data.message) return;
+      io.to(`group_${data.groupId}`).emit('new_group_message', {
+        ...data.message,
+        sender_id: authUserId,
       });
     });
 
-    // 5. Flujo Bidireccional en Tiempo Real de Negociación y Pactación de Carreras
-    socket.on('ride_request_broadcast', (data: {
-      passengerId: string;
-      passengerName: string;
-      origin: string;
-      destination: string;
-      proposedFare: string;
-      passengerCount: number;
-      hasLuggage: boolean;
-      userCoords?: { lat: number; lng: number } | null;
-      driverId?: string; // Si es carrera directa
-    }) => {
-      const payload = {
-        ...data,
-        requestId: `ride_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
-        createdAt: new Date().toISOString()
-      };
-
-      if (data.driverId) {
-        // Enviar a la sala privada del chofer específico
-        io.to(`user_${data.driverId}`).emit('ride_request_incoming', payload);
-      } else {
-        // Enviar a todos los conductores activos en el mapa provincial
-        io.to('barranca_live_map').emit('ride_request_incoming', payload);
-      }
-    });
-
-    // Chofer Acepta o Contraoferta una Carrera
-    socket.on('ride_response_from_driver', (data: {
-      requestId: string;
-      passengerId: string;
-      driverId: string;
-      driverName: string;
-      plate: string;
-      brandModel: string;
-      driverPhone?: string;
-      status: 'ACCEPTED' | 'COUNTER_OFFER' | 'REJECTED';
-      offeredFare: string;
-      distanceMin?: number;
-    }) => {
-      // Notificar al pasajero en su sala privada de forma inmediata
-      io.to(`user_${data.passengerId}`).emit('ride_response_received', {
-        ...data,
-        timestamp: new Date().toISOString()
+    // Mensajería privada 1 a 1 de carrera (autenticada)
+    socket.on('send_ride_chat', (data: { targetUserId: string; message: any }) => {
+      if (!authUserId || !data?.targetUserId || !data?.message) return;
+      io.to(`user_${data.targetUserId}`).emit('ride_chat_message', {
+        ...data.message,
+        fromUserId: authUserId,
       });
-    });
-
-    // Pasajero confirma y pacta con el chofer (Genera PIN de seguridad)
-    socket.on('ride_agreement_finalized', (data: {
-      requestId: string;
-      passengerId: string;
-      driverId: string;
-      finalFare: string;
-      securityPin: string;
-      pickupLocation: string;
-      destination: string;
-    }) => {
-      const room = `trip_${data.requestId}`;
-      socket.join(room);
-
-      // Notificar a ambas partes
-      io.to(`user_${data.driverId}`).emit('ride_confirmed_driver', data);
-      io.to(`user_${data.passengerId}`).emit('ride_confirmed_passenger', data);
-    });
-
-    // 6. Publicación y Sincronización Inmediata de Estado de Conducción del Chofer
-    socket.on('driver_publish_status', (data: {
-      vehicleId: string;
-      status: string;
-      note: string;
-      driverName?: string;
-    }) => {
-      io.to('barranca_live_map').emit('vehicle_status_changed', {
-        vehicleId: data.vehicleId,
-        status: data.status,
-        note: data.note,
-        updatedAt: new Date().toISOString()
-      });
-    });
-
-    // 7. Mensajería Instantánea de Grupos en Vivo
-    socket.on('send_group_message', (data: {
-      groupId: string;
-      message: any;
-    }) => {
-      if (data.groupId && data.message) {
-        io.to(`group_${data.groupId}`).emit('new_group_message', data.message);
-      }
-    });
-
-    // 8. Mensajería Privada 1 a 1 de Negociación y Carrera Pactada en Tiempo Real
-    socket.on('send_ride_chat', (data: {
-      targetUserId: string;
-      message: any;
-      fromUserId?: string;
-    }) => {
-      if (data?.targetUserId && data?.message) {
-        io.to(`user_${data.targetUserId}`).emit('ride_chat_message', data.message);
-      }
     });
 
     socket.on('disconnect', () => {
-      // Limpieza de presencia si el usuario estaba transmitiendo
-      const uid = socket.data.userId;
-      if (uid && liveUsersPresence.has(uid)) {
-        liveUsersPresence.delete(uid);
-        io.to('barranca_live_map').emit('user_presence_removed', { userId: uid });
+      if (authUserId && liveUsersPresence.has(authUserId)) {
+        const existing = liveUsersPresence.get(authUserId);
+        liveUsersPresence.delete(authUserId);
+        if (existing) {
+          io.to(`province_${existing.ubigeo}`).emit('user_presence_removed', { userId: authUserId });
+        }
       }
     });
   });

@@ -3,23 +3,25 @@ import dotenv from 'dotenv';
 
 dotenv.config();
 
-const supabaseUrl = process.env.SUPABASE_URL || 'https://rnrstlizbgmxkjsekodl.supabase.co';
-const supabaseAnonKey = process.env.SUPABASE_ANON_KEY || 'sb_publishable_D6xn1hkmqDGwYfswg1ZhBg_3IkSXw9N';
+const supabaseUrl = process.env.SUPABASE_URL || '';
+const supabaseAnonKey = process.env.SUPABASE_ANON_KEY || '';
 const supabaseServiceKey = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
 
 if (!supabaseUrl || !supabaseAnonKey) {
-  console.warn('[Supabase Config] Advertencia: SUPABASE_URL o SUPABASE_ANON_KEY no están definidos.');
+  console.warn('[Supabase Config] Faltan SUPABASE_URL o SUPABASE_ANON_KEY en variables de entorno.');
 }
 
-// Cliente estándar anónimo
-export const supabase: SupabaseClient = createClient(supabaseUrl, supabaseAnonKey, {
-  auth: {
-    persistSession: false,
-    autoRefreshToken: false,
-  },
-});
+export const supabase: SupabaseClient = createClient(
+  supabaseUrl || 'https://placeholder.supabase.co',
+  supabaseAnonKey || 'placeholder',
+  {
+    auth: {
+      persistSession: false,
+      autoRefreshToken: false,
+    },
+  }
+);
 
-// Cliente administrativo con service role (si está disponible)
 export const supabaseAdmin: SupabaseClient = supabaseServiceKey
   ? createClient(supabaseUrl, supabaseServiceKey, {
       auth: {
@@ -29,9 +31,8 @@ export const supabaseAdmin: SupabaseClient = supabaseServiceKey
     })
   : supabase;
 
-// Generador de cliente de Supabase autenticado con el token Bearer del usuario (satisface políticas RLS auth.uid())
 export function getAuthenticatedSupabaseClient(authHeader?: string): SupabaseClient {
-  if (!authHeader) return supabaseAdmin;
+  if (!authHeader) return supabase;
   const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : authHeader;
   return createClient(supabaseUrl, supabaseAnonKey, {
     auth: {
@@ -40,8 +41,8 @@ export function getAuthenticatedSupabaseClient(authHeader?: string): SupabaseCli
     },
     global: {
       headers: {
-        Authorization: `Bearer ${token}`
-      }
-    }
+        Authorization: `Bearer ${token}`,
+      },
+    },
   });
 }
