@@ -19,9 +19,74 @@ interface PeruMapEngineProps {
   flyToTarget?: { lat: number; lng: number; zoom?: number; ts: number } | null;
 }
 
-// Estilos vectoriales Carto GL (gratuitos, alta disponibilidad) + respaldo automático raster OSM
+// Estilos vectoriales Carto GL + Satélite / Híbrido Esri con atribución oficial + respaldo OSM
 const DAY_STYLE_URL = 'https://basemaps.cartocdn.com/gl/voyager-gl-style/style.json';
 const NIGHT_STYLE_URL = 'https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json';
+
+const SATELLITE_STYLE: maplibregl.StyleSpecification = {
+  version: 8,
+  sources: {
+    esri_sat: {
+      type: 'raster',
+      tiles: [
+        'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+      ],
+      tileSize: 256,
+      attribution: 'Tiles © Esri — Maxar, Earthstar Geographics',
+    },
+  },
+  layers: [
+    {
+      id: 'esri-satellite-layer',
+      type: 'raster',
+      source: 'esri_sat',
+      minzoom: 0,
+      maxzoom: 19,
+    },
+  ],
+};
+
+const HYBRID_STYLE: maplibregl.StyleSpecification = {
+  version: 8,
+  sources: {
+    esri_sat: {
+      type: 'raster',
+      tiles: [
+        'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+      ],
+      tileSize: 256,
+      attribution: 'Tiles © Esri · Etiquetas © CARTO / OpenStreetMap',
+    },
+    carto_labels: {
+      type: 'raster',
+      tiles: ['https://basemaps.cartocdn.com/rastertiles/voyager_only_labels/{z}/{x}/{y}@2x.png'],
+      tileSize: 256,
+    },
+  },
+  layers: [
+    {
+      id: 'esri-satellite-base',
+      type: 'raster',
+      source: 'esri_sat',
+      minzoom: 0,
+      maxzoom: 19,
+    },
+    {
+      id: 'carto-hybrid-labels',
+      type: 'raster',
+      source: 'carto_labels',
+      minzoom: 0,
+      maxzoom: 19,
+    },
+  ],
+};
+
+function getMapStyleForMode(mode: 'day' | 'night' | 'satellite' | 'hybrid') {
+  if (mode === 'night') return NIGHT_STYLE_URL;
+  if (mode === 'satellite') return SATELLITE_STYLE;
+  if (mode === 'hybrid') return HYBRID_STYLE;
+  return DAY_STYLE_URL;
+}
 
 const FALLBACK_OSM_STYLE: maplibregl.StyleSpecification = {
   version: 8,
@@ -89,7 +154,7 @@ export default function PeruMapEngine({
 
     const map = new maplibregl.Map({
       container: containerRef.current,
-      style: themeMode === 'night' ? NIGHT_STYLE_URL : DAY_STYLE_URL,
+      style: getMapStyleForMode(themeMode),
       center: activeProvince.center,
       zoom: 13.5,
       pitch: 0,
@@ -171,7 +236,7 @@ export default function PeruMapEngine({
     if (!map || prevThemeRef.current === themeMode) return;
     prevThemeRef.current = themeMode;
     setMapReady(false);
-    map.setStyle(themeMode === 'night' ? NIGHT_STYLE_URL : DAY_STYLE_URL);
+    map.setStyle(getMapStyleForMode(themeMode));
   }, [themeMode]);
 
   // 3. Volar suavemente cuando cambia la provincia activa

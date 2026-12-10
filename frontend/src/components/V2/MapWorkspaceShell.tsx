@@ -75,7 +75,11 @@ interface SearchResultItem {
   lat: number;
   lng: number;
   plusCode: string;
+  source?: 'PARADERO' | 'PHOTON' | 'NOMINATIM';
+  distanceMeters?: number;
 }
+
+const API_URL = process.env.NEXT_PUBLIC_API_URL || 'https://rutalink-backend.onrender.com';
 
 export default function MapWorkspaceShell() {
   const { user, profile, isGuest } = useAuth();
@@ -124,9 +128,32 @@ export default function MapWorkspaceShell() {
   const [isSearching, setIsSearching] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
 
-  // Datos operativos de movilidad (Supabase)
+  // Datos operativos de movilidad (Backend provincial + Supabase)
   const [vehicles, setVehicles] = useState<VehicleUnit[]>([]);
   const [stops, setStops] = useState<StopPoint[]>([]);
+
+  // Demarcación de paraderos (Solo Admin / Despachador)
+  const [showDemarcateForm, setShowDemarcateForm] = useState(false);
+  const [newStopName, setNewStopName] = useState('');
+  const [newStopType, setNewStopType] = useState<'BASE' | 'ZONA_TRANQUILA' | 'HABITUAL'>('BASE');
+  const [newStopRef, setNewStopRef] = useState('');
+  const [savingStop, setSavingStop] = useState(false);
+  const [stopFeedback, setStopFeedback] = useState<string | null>(null);
+
+  // Roles delimitados reales
+  const activeRole = profile?.active_role || 'PASAJERO';
+  const isAdminOrDispatcher =
+    !isGuest &&
+    (activeRole === 'ADMIN_EMPRESA' ||
+      activeRole === 'ADMIN_GRUPO_PASAJEROS' ||
+      activeRole === 'ENCARGADO_PARADERO' ||
+      activeRole === 'SUPERADMIN');
+  const isDriverRole =
+    !isGuest &&
+    (activeRole === 'CONDUCTOR_AFILIADO' ||
+      activeRole === 'CONDUCTOR_INDEPENDIENTE' ||
+      activeRole === 'CHOFER' ||
+      activeRole === 'CONDUCTOR');
 
   // Modales RutaLink
   const [authModalOpen, setAuthModalOpen] = useState(false);
@@ -172,31 +199,87 @@ export default function MapWorkspaceShell() {
     return () => clearTimeout(t);
   }, [provinceBannerMessage, clearProvinceBanner]);
 
-  // Cargar vehículos y paraderos reales desde Supabase (graceful fallback si no hay tabla/red)
-  useEffect(() => {
-    let active = true;
-    async function loadMobilityData() {
-      try {
-        const [{ data: vData }, { data: sData }] = await Promise.all([
-          supabase.from('vehicles').select('*').limit(50),
-          supabase.from('stops').select('*').limit(50),
-        ]);
-        if (!active) return;
-        if (Array.isArray(vData)) {
-          setVehicles(vData as unknown as VehicleUnit[]);
+  // Cargar paraderos demarcados y vehículos de la provincia activa
+  const loadProvincialMobility = useCallback(async () => {
+    try {
+      const [stopsRes, vQuery] = await Promise.all([
+        fetch(`${API_URL}/api/stops`, {
+          headers: { 'X-Province-Id': activeProvince.ubigeo },
+        }).catch(() => null),
+        supabase
+          .from('vehicles')
+          .select('*')
+          .eq('ubigeo_prov', activeProvince.ubigeo)
+          .limit(50),
+      ]);
+
+      if (stopsRes && stopsRes.ok) {
+        const json = await stopsRes.json();
+        if (Array.isArray(json.stops)) {
+          setStops(json.stops as StopPoint[]);
         }
-        if (Array.isArray(sData)) {
-          setStops(sData as unknown as StopPoint[]);
-        }
-      } catch {
-        // Silencioso en modo offline
       }
+      if (Array.isArray(vQuery.data)) {
+        setVehicles(vQuery.data as unknown as VehicleUnit[]);
+      }
+    } catch {
+      // Silencioso en modo offline
     }
-    loadMobilityData();
-    return () => {
-      active = false;
-    };
   }, [activeProvince.ubigeo]);
+
+  useEffect(() => {
+    loadProvincialMobility();
+  }, [loadProvincialMobility]);
+
+  // Demarcar nuevo paradero en la provincia activa (Admin / Despachador)
+  const handleDemarcateStop = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setStopFeedback(null);
+    const target = selectedPoint
+      ? { lat: selectedPoint.lat, lng: selectedPoint.lng }
+      : userGps || { lat: activeProvince.center[1], lng: activeProvince.center[0] };
+
+    if (!newStopName.trim()) return;
+    setSavingStop(true);
+    try {
+      const { data: sessionData } = await supabase.auth.getSession();
+      const token = sessionData.session?.access_token;
+      if (!token) {
+        setStopFeedback('Inicia sesión para demarcar un paradero.');
+        return;
+      }
+
+      const res = await fetch(`${API_URL}/api/stops`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+          'X-Province-Id': activeProvince.ubigeo,
+        },
+        body: JSON.stringify({
+          name: newStopName.trim(),
+          type: newStopType,
+          address_reference: newStopRef.trim() || undefined,
+          lat: target.lat,
+          lng: target.lng,
+        }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setStopFeedback(json.error || 'No se pudo demarcar el paradero.');
+        return;
+      }
+
+      setNewStopName('');
+      setNewStopRef('');
+      setShowDemarcateForm(false);
+      setStopFeedback(`Paradero demarcado en ${activeProvince.name}. Ya es visible en el buscador y "Cerca de mí".`);
+      await loadProvincialMobility();
+      setFlyToTarget({ lat: target.lat, lng: target.lng, zoom: 16, ts: Date.now() });
+    } finally {
+      setSavingStop(false);
+    }
+  };
 
   // Localizar con GPS real del dispositivo + resolución dinámica de provincia con histéresis
   const handleLocateMe = useCallback(() => {
@@ -291,28 +374,35 @@ export default function MapWorkspaceShell() {
         }
       }
 
-      // 3. Búsqueda acotada al Bounding Box de la provincia activa (Nominatim gratuito)
+      // 3. Motor de Geobúsqueda Provincial de 3 Niveles (Backend PostGIS + Photon + Nominatim)
       const [minLng, minLat, maxLng, maxLat] = getProvinceBBox(activeProvince, 4);
-      const q = `${parsed.normalized}, ${activeProvince.name}, ${activeProvince.department}, Peru`;
-      const url = `https://nominatim.openstreetmap.org/search?format=json&limit=6&countrycodes=pe&viewbox=${minLng},${maxLat},${maxLng},${minLat}&bounded=1&q=${encodeURIComponent(
-        q
-      )}`;
+      const refLat = userGps?.lat ?? activeProvince.center[1];
+      const refLng = userGps?.lng ?? activeProvince.center[0];
+      const params = new URLSearchParams({
+        q: parsed.normalized,
+        lat: String(refLat),
+        lng: String(refLng),
+        bbox: `${minLng},${minLat},${maxLng},${maxLat}`,
+        provinceName: activeProvince.name,
+      });
 
-      const res = await fetch(url, {
-        headers: { 'Accept-Language': 'es-PE,es' },
+      const res = await fetch(`${API_URL}/api/search?${params.toString()}`, {
+        headers: { 'X-Province-Id': activeProvince.ubigeo },
       });
       if (res.ok) {
         const data = await res.json();
-        const mapped: SearchResultItem[] = (data || []).map((r: any) => {
-          const lat = parseFloat(r.lat);
-          const lng = parseFloat(r.lon);
+        const mapped: SearchResultItem[] = (data.results || []).map((r: any) => {
+          const lat = Number(r.lat);
+          const lng = Number(r.lng);
           return {
-            id: String(r.place_id),
-            title: r.name || r.display_name.split(',')[0],
-            subtitle: r.display_name,
+            id: String(r.id),
+            title: r.title,
+            subtitle: r.subtitle,
             lat,
             lng,
             plusCode: encodePlusCode(lat, lng),
+            source: r.source,
+            distanceMeters: r.distanceMeters,
           };
         });
         setSearchResults(mapped);
@@ -494,11 +584,25 @@ export default function MapWorkspaceShell() {
                       }}
                       className="w-full text-left p-3.5 rounded-xl bg-subtle/50 hover:bg-subtle border border-line transition-colors"
                     >
-                      <div className="text-base font-semibold text-ink">{item.title}</div>
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="text-base font-semibold text-ink">{item.title}</div>
+                        {item.distanceMeters !== undefined && (
+                          <span className="font-mono text-xs px-2 py-0.5 rounded-md bg-surface border border-line text-muted shrink-0">
+                            {formatDistance(item.distanceMeters)}
+                          </span>
+                        )}
+                      </div>
                       <div className="text-sm text-muted line-clamp-2 mt-0.5">{item.subtitle}</div>
-                      <div className="mt-2 inline-flex items-center gap-1.5 font-mono text-xs px-2.5 py-1 rounded-md bg-surface border border-line text-brand font-medium">
-                        <MapPin className="w-3.5 h-3.5" />
-                        {formatShortPlusCode(item.plusCode, activeProvince.name)}
+                      <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                        {item.source === 'PARADERO' && (
+                          <span className="text-xs px-2 py-0.5 rounded-md bg-brand text-white font-semibold">
+                            Paradero oficial
+                          </span>
+                        )}
+                        <span className="inline-flex items-center gap-1 font-mono text-xs px-2 py-0.5 rounded-md bg-surface border border-line text-brand font-medium">
+                          <MapPin className="w-3.5 h-3.5" />
+                          {formatShortPlusCode(item.plusCode, activeProvince.name)}
+                        </span>
                       </div>
                     </button>
                   ))}
@@ -684,6 +788,34 @@ export default function MapWorkspaceShell() {
               )}
             </div>
 
+            {/* Estilo de mapa (Calles / Noche / Satélite / Híbrido) */}
+            <div className="space-y-2.5">
+              <h3 className="text-base font-bold text-ink">Vista del mapa</h3>
+              <div className="grid grid-cols-2 gap-2">
+                {(
+                  [
+                    { id: 'day', label: 'Calles Día' },
+                    { id: 'night', label: 'Calles Noche' },
+                    { id: 'satellite', label: 'Satélite' },
+                    { id: 'hybrid', label: 'Híbrido' },
+                  ] as const
+                ).map((mode) => (
+                  <button
+                    key={mode.id}
+                    type="button"
+                    onClick={() => setThemeMode(mode.id)}
+                    className={`h-11 px-3 rounded-xl border text-sm font-semibold transition-colors ${
+                      themeMode === mode.id
+                        ? 'bg-brand text-white border-brand'
+                        : 'bg-surface text-ink border-line hover:bg-subtle'
+                    }`}
+                  >
+                    {mode.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
             {/* Capas visibles */}
             <div className="space-y-2.5">
               <h3 className="text-base font-bold text-ink flex items-center gap-2">
@@ -810,22 +942,129 @@ export default function MapWorkspaceShell() {
         {activeTab === 'mobility' && (
           <div className="space-y-4">
             <div className="p-4 rounded-2xl bg-subtle/60 border border-line">
-              <div className="text-sm font-semibold text-ink">
-                Red de Movilidad — {activeProvince.name}
+              <div className="flex items-center justify-between gap-2">
+                <div className="text-sm font-semibold text-ink">
+                  Movilidad — {activeProvince.name}
+                </div>
+                <span className="text-xs font-semibold px-2.5 py-1 rounded-lg bg-surface border border-line text-brand">
+                  {isGuest ? 'Invitado' : activeRole.replace(/_/g, ' ')}
+                </span>
               </div>
               <div className="grid grid-cols-2 gap-3 mt-3">
+                <div className="p-3 rounded-xl bg-surface border border-line">
+                  <div className="text-xs text-muted">Paraderos demarcados</div>
+                  <div className="text-2xl font-bold text-ink mt-0.5">{stops.length}</div>
+                </div>
                 <div className="p-3 rounded-xl bg-surface border border-line">
                   <div className="text-xs text-muted">Unidades activas</div>
                   <div className="text-2xl font-bold text-ink mt-0.5">{vehicles.length}</div>
                 </div>
-                <div className="p-3 rounded-xl bg-surface border border-line">
-                  <div className="text-xs text-muted">Paraderos</div>
-                  <div className="text-2xl font-bold text-ink mt-0.5">{stops.length}</div>
-                </div>
               </div>
             </div>
 
-            <div className="space-y-2.5">
+            {stopFeedback && (
+              <div className="p-3.5 rounded-xl bg-brand/10 border border-brand/30 text-brand text-sm font-medium">
+                {stopFeedback}
+              </div>
+            )}
+
+            {/* Herramienta exclusiva de Administrador / Despachador: Demarcar Paraderos */}
+            {isAdminOrDispatcher && (
+              <div className="p-4 rounded-2xl bg-surface border border-brand/40 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <div className="text-sm font-bold text-ink">Demarcar paradero oficial</div>
+                    <div className="text-xs text-muted">
+                      Usa el punto que tocaste en el mapa o tu GPS actual
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowDemarcateForm(!showDemarcateForm)}
+                    className="h-9 px-3 rounded-lg bg-brand text-white text-xs font-semibold shrink-0"
+                  >
+                    {showDemarcateForm ? 'Cerrar' : '+ Nuevo'}
+                  </button>
+                </div>
+
+                {showDemarcateForm && (
+                  <form onSubmit={handleDemarcateStop} className="space-y-3 pt-2 border-t border-line">
+                    <input
+                      type="text"
+                      required
+                      value={newStopName}
+                      onChange={(e) => setNewStopName(e.target.value)}
+                      placeholder="Nombre del paradero (ej. Base Comité 1 - UNAB)"
+                      className="w-full h-11 px-3.5 rounded-xl bg-subtle/60 border border-line text-sm text-ink"
+                    />
+                    <select
+                      value={newStopType}
+                      onChange={(e) => setNewStopType(e.target.value as any)}
+                      className="w-full h-11 px-3.5 rounded-xl bg-subtle/60 border border-line text-sm text-ink"
+                    >
+                      <option value="BASE">Paradero Base (Empresa / Comité)</option>
+                      <option value="ZONA_TRANQUILA">Punto de Parada en Zona Segura</option>
+                      <option value="HABITUAL">Paradero Habitual</option>
+                    </select>
+                    <input
+                      type="text"
+                      value={newStopRef}
+                      onChange={(e) => setNewStopRef(e.target.value)}
+                      placeholder="Referencia (ej. Frente a puerta principal)"
+                      className="w-full h-11 px-3.5 rounded-xl bg-subtle/60 border border-line text-sm text-ink"
+                    />
+                    <div className="text-xs text-muted font-mono">
+                      Ubicación: {(selectedPoint?.lat ?? userGps?.lat ?? activeProvince.center[1]).toFixed(5)},{' '}
+                      {(selectedPoint?.lng ?? userGps?.lng ?? activeProvince.center[0]).toFixed(5)}
+                    </div>
+                    <button
+                      type="submit"
+                      disabled={savingStop}
+                      className="w-full h-11 rounded-xl bg-brand hover:bg-brand-hover text-white text-sm font-semibold disabled:opacity-60"
+                    >
+                      {savingStop ? 'Guardando paradero…' : 'Guardar paradero en la provincia'}
+                    </button>
+                  </form>
+                )}
+              </div>
+            )}
+
+            {/* Paraderos Cerca de Mí en la provincia activa */}
+            <div className="space-y-2">
+              <div className="text-sm font-semibold text-ink">
+                Paraderos en {activeProvince.name}
+              </div>
+              {stops.length === 0 ? (
+                <div className="p-4 rounded-xl bg-surface border border-line text-sm text-muted">
+                  Aún no hay paraderos demarcados en {activeProvince.name}. Los administradores de comités y despachadores pueden marcarlos directamente en el mapa.
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  {stops.slice(0, 6).map((s) => (
+                    <button
+                      key={s.id}
+                      type="button"
+                      onClick={() => {
+                        setFlyToTarget({ lat: s.latitude, lng: s.longitude, zoom: 16.5, ts: Date.now() });
+                        setMobileSheetOpen(false);
+                      }}
+                      className="w-full text-left px-4 py-3 rounded-xl bg-surface hover:bg-subtle border border-line flex items-center justify-between gap-3"
+                    >
+                      <div className="min-w-0">
+                        <div className="text-sm font-semibold text-ink truncate">{s.name}</div>
+                        <div className="text-xs text-muted truncate">
+                          {s.address_reference || s.type}
+                        </div>
+                      </div>
+                      <MapPin className="w-4 h-4 text-brand shrink-0" />
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Acciones delimitadas por rol */}
+            <div className="space-y-2.5 pt-1">
               <button
                 type="button"
                 onClick={() => (isGuest ? setAuthModalOpen(true) : setActiveRidesOpen(true))}
@@ -850,29 +1089,33 @@ export default function MapWorkspaceShell() {
                 <ChevronRight className="w-4 h-4" />
               </button>
 
-              <button
-                type="button"
-                onClick={() => (isGuest ? setAuthModalOpen(true) : setDriverCockpitOpen(true))}
-                className="w-full h-12 px-4 rounded-xl bg-surface hover:bg-subtle border border-line text-ink text-sm font-semibold flex items-center justify-between transition-colors"
-              >
-                <span className="flex items-center gap-2.5">
-                  <Car className="w-4 h-4 text-amberway" />
-                  Cabina en vivo del conductor
-                </span>
-                <ChevronRight className="w-4 h-4" />
-              </button>
+              {(isDriverRole || isAdminOrDispatcher) && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setDriverCockpitOpen(true)}
+                    className="w-full h-12 px-4 rounded-xl bg-surface hover:bg-subtle border border-line text-ink text-sm font-semibold flex items-center justify-between transition-colors"
+                  >
+                    <span className="flex items-center gap-2.5">
+                      <Car className="w-4 h-4 text-amberway" />
+                      Cabina en vivo del conductor
+                    </span>
+                    <ChevronRight className="w-4 h-4" />
+                  </button>
 
-              <button
-                type="button"
-                onClick={() => (isGuest ? setAuthModalOpen(true) : setVehicleDesignerOpen(true))}
-                className="w-full h-12 px-4 rounded-xl bg-surface hover:bg-subtle border border-line text-ink text-sm font-semibold flex items-center justify-between transition-colors"
-              >
-                <span className="flex items-center gap-2.5">
-                  <Plus className="w-4 h-4 text-brand" />
-                  Configurar mi vehículo SVG
-                </span>
-                <ChevronRight className="w-4 h-4" />
-              </button>
+                  <button
+                    type="button"
+                    onClick={() => setVehicleDesignerOpen(true)}
+                    className="w-full h-12 px-4 rounded-xl bg-surface hover:bg-subtle border border-line text-ink text-sm font-semibold flex items-center justify-between transition-colors"
+                  >
+                    <span className="flex items-center gap-2.5">
+                      <Plus className="w-4 h-4 text-brand" />
+                      Configurar mi vehículo SVG
+                    </span>
+                    <ChevronRight className="w-4 h-4" />
+                  </button>
+                </>
+              )}
             </div>
           </div>
         )}

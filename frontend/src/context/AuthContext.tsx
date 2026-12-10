@@ -15,7 +15,7 @@ interface AuthContextType {
   resetPassword: (email: string) => Promise<{ error?: string }>;
   updateProfile: (data: Partial<UserProfile>) => Promise<{ error?: string }>;
   switchRole: (newRole: UserRole) => Promise<void>;
-  deleteAccount: (code?: string, phone?: string) => Promise<{ error?: string }>;
+  deleteAccount: (passwordOrCode?: string, phone?: string) => Promise<{ error?: string }>;
 }
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
@@ -405,63 +405,43 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     await updateProfile({ active_role: newRole });
   };
 
-  const deleteAccount = async (code?: string, phone?: string) => {
+  const deleteAccount = async (passwordOrCode?: string) => {
     if (!user) return { error: 'No autenticado' };
-    if (!code || code.trim().length !== 6) {
-      return { error: 'Debes ingresar el código de 6 dígitos enviado a tu correo.' };
+    const secret = (passwordOrCode || '').trim();
+    if (secret.length < 6) {
+      return { error: 'Ingresa tu contraseña actual (o el código de 6 dígitos) para confirmar.' };
     }
     try {
       const apiUrl = process.env.NEXT_PUBLIC_API_URL || 'https://rutalink-backend.onrender.com';
       const session = (await supabase.auth.getSession()).data.session;
-
-      // 1. Intentar borrado en backend con validación OTP
-      let backendSuccess = false;
-      try {
-        const res = await fetch(`${apiUrl}/api/auth/account`, {
-          method: 'DELETE',
-          headers: {
-            'Authorization': `Bearer ${session?.access_token || ''}`,
-            'Content-Type': 'application/json'
-          },
-          body: JSON.stringify({
-            code: code.trim(),
-            phone: phone || profile?.phone
-          })
-        });
-        if (res.ok) {
-          backendSuccess = true;
-        } else {
-          const d = await res.json().catch(() => ({}));
-          if (d.error) {
-            return { error: d.error };
-          }
-        }
-      } catch (beErr) {
-        console.warn('[Delete Backend Exception, fallback to Supabase direct]:', beErr);
+      if (!session?.access_token) {
+        return { error: 'Tu sesión expiró. Vuelve a iniciar sesión para eliminar la cuenta.' };
       }
 
-      // 2. Ejecutar borrado permanente irrevocable en base de datos y auth.users
-      try {
-        await supabase.rpc('delete_user_account', { target_user_id: user.id });
-      } catch (rpcErr) {
-        console.warn('[Direct RPC delete_user_account exception]:', rpcErr);
+      const isNumericOtp = /^\d{6}$/.test(secret);
+      const res = await fetch(`${apiUrl}/api/auth/account`, {
+        method: 'DELETE',
+        headers: {
+          Authorization: `Bearer ${session.access_token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(isNumericOtp ? { code: secret } : { password: secret }),
+      });
+
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        return { error: data.error || 'No se pudo eliminar la cuenta.' };
       }
 
-      // 3. Cerrar sesión y purgar almacenamiento local completo
       await logout();
       if (typeof window !== 'undefined') {
-        localStorage.clear();
+        localStorage.removeItem('rutalink_user_session');
+        localStorage.removeItem('rutalink_session');
         sessionStorage.clear();
       }
       return {};
     } catch (err: any) {
-      console.error('[Delete Account Fallback]:', err);
-      await logout();
-      if (typeof window !== 'undefined') {
-        localStorage.clear();
-        sessionStorage.clear();
-      }
-      return {};
+      return { error: err?.message || 'Error de conexión al eliminar la cuenta.' };
     }
   };
 

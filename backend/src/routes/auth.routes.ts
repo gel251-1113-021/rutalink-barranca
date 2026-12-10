@@ -231,7 +231,7 @@ router.put('/profile', requireAuth, async (req: AuthenticatedRequest, res: Respo
   }
 });
 
-// DELETE /api/auth/account — Eliminación real y auditada con verificación OTP
+// DELETE /api/auth/account — Eliminación real y auditada (acepta contraseña actual O código OTP)
 router.delete('/account', requireAuth, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
   if (!req.user?.id || !req.user?.email) {
     res.status(401).json({ error: 'No autorizado' });
@@ -240,16 +240,43 @@ router.delete('/account', requireAuth, async (req: AuthenticatedRequest, res: Re
 
   const cleanEmail = req.user.email.trim().toLowerCase();
   const code = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
 
-  const entry = otpStore.get(cleanEmail);
-  if (!entry || entry.code !== code || Date.now() > entry.expiresAt) {
-    res.status(400).json({ error: 'Código de verificación inválido o expirado.' });
+  let verified = false;
+
+  // Método 1: Verificación por contraseña actual (funciona siempre, incluso antes de verificar dominio SMTP)
+  if (password.length >= 6) {
+    const { data, error } = await supabaseAdmin.auth.signInWithPassword({
+      email: cleanEmail,
+      password,
+    });
+    if (!error && data?.user?.id === req.user.id) {
+      verified = true;
+    } else {
+      res.status(401).json({ error: 'La contraseña actual es incorrecta.' });
+      return;
+    }
+  } else if (code.length === 6) {
+    // Método 2: Verificación por código OTP enviado al correo
+    const entry = otpStore.get(cleanEmail);
+    if (!entry || entry.code !== code || Date.now() > entry.expiresAt) {
+      res.status(400).json({ error: 'Código de verificación inválido o expirado.' });
+      return;
+    }
+    otpStore.delete(cleanEmail);
+    verified = true;
+  }
+
+  if (!verified) {
+    res.status(400).json({ error: 'Confirma tu contraseña actual o ingresa el código de 6 dígitos.' });
     return;
   }
 
-  otpStore.delete(cleanEmail);
-
   try {
+    // Limpiar suscripciones push y perfil antes de eliminar usuario en auth.users
+    await dbPool.query('DELETE FROM public.push_subscriptions WHERE user_id = $1;', [req.user.id]).catch(() => null);
+    await dbPool.query('DELETE FROM public.profiles WHERE id = $1;', [req.user.id]).catch(() => null);
+
     const { error } = await supabaseAdmin.auth.admin.deleteUser(req.user.id);
     if (error) {
       res.status(500).json({ error: error.message });

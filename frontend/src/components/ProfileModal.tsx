@@ -315,24 +315,23 @@ export default function ProfileModal({ isOpen, onClose }: ProfileModalProps) {
             ) : (
               <div className="p-4 rounded-xl bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900 space-y-3">
                 <p className="text-sm text-red-700 dark:text-red-300">
-                  Ingresa el código de 6 dígitos enviado a tu correo para confirmar la eliminación definitiva.
+                  Esta acción borra permanentemente tu cuenta y perfil. Ingresa tu <strong>contraseña actual</strong> para confirmar:
                 </p>
-                <div className="flex gap-2">
+                <div className="flex flex-col sm:flex-row gap-2">
                   <input
-                    type="text"
-                    maxLength={6}
+                    type="password"
                     value={deleteCode}
                     onChange={(e) => setDeleteCode(e.target.value)}
-                    placeholder="Código de 6 dígitos"
-                    className="flex-1 h-11 px-3.5 rounded-xl bg-surface border border-red-300 font-mono text-base text-ink"
+                    placeholder="Tu contraseña actual"
+                    className="flex-1 h-11 px-3.5 rounded-xl bg-surface border border-red-300 text-base text-ink"
                   />
                   <button
                     type="button"
                     disabled={deleting}
                     onClick={handleDeleteAccount}
-                    className="h-11 px-4 rounded-xl bg-red-600 hover:bg-red-700 text-white text-sm font-semibold disabled:opacity-50"
+                    className="h-11 px-4 rounded-xl bg-red-600 hover:bg-red-700 text-white text-sm font-semibold disabled:opacity-50 shrink-0"
                   >
-                    {deleting ? 'Borrando…' : 'Confirmar'}
+                    {deleting ? 'Eliminando…' : 'Eliminar cuenta'}
                   </button>
                 </div>
               </div>

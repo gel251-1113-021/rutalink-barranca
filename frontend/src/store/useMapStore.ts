@@ -11,7 +11,7 @@ import {
 import { GeoPoint } from '../lib/geo/measure';
 import { encodePlusCode } from '../lib/geo/plusCodes';
 
-export type MapThemeMode = 'day' | 'night';
+export type MapThemeMode = 'day' | 'night' | 'satellite' | 'hybrid';
 export type MapToolMode = 'explore' | 'measure_distance' | 'measure_area';
 
 export interface SelectedMapPoint {
