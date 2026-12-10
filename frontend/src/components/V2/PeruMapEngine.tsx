@@ -19,10 +19,30 @@ interface PeruMapEngineProps {
   flyToTarget?: { lat: number; lng: number; zoom?: number; ts: number } | null;
 }
 
-// Estilos vectoriales abiertos 100% gratuitos (OpenFreeMap - sin API Key)
-// Cuando se conecte Cloudflare R2 con los 196 .pmtiles, se reemplaza por pmtiles://tiles.tudominio.com/{ubigeo}.pmtiles
-const DAY_STYLE_URL = 'https://tiles.openfreemap.org/styles/liberty';
+// Estilos vectoriales Carto GL (gratuitos, alta disponibilidad) + respaldo automático raster OSM
+const DAY_STYLE_URL = 'https://basemaps.cartocdn.com/gl/voyager-gl-style/style.json';
 const NIGHT_STYLE_URL = 'https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json';
+
+const FALLBACK_OSM_STYLE: maplibregl.StyleSpecification = {
+  version: 8,
+  sources: {
+    osm: {
+      type: 'raster',
+      tiles: ['https://tile.openstreetmap.org/{z}/{x}/{y}.png'],
+      tileSize: 256,
+      attribution: '© OpenStreetMap contributors',
+    },
+  },
+  layers: [
+    {
+      id: 'osm-tiles',
+      type: 'raster',
+      source: 'osm',
+      minzoom: 0,
+      maxzoom: 19,
+    },
+  ],
+};
 
 let pmtilesProtocolRegistered = false;
 
@@ -91,8 +111,16 @@ export default function PeruMapEngine({
     );
     map.addControl(
       new maplibregl.ScaleControl({ maxWidth: 120, unit: 'metric' }),
-      'bottom-left'
+      'bottom-right'
     );
+
+    let fallbackApplied = false;
+    map.on('error', () => {
+      if (!fallbackApplied && !map.isStyleLoaded()) {
+        fallbackApplied = true;
+        map.setStyle(FALLBACK_OSM_STYLE);
+      }
+    });
 
     map.on('load', () => {
       setMapReady(true);
