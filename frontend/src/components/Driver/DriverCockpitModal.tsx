@@ -1,9 +1,17 @@
 'use client';
 
-import React, { useState } from 'react';
-import { X, Check, AlertCircle, Send, CheckCircle2, Car, Users, Volume2, Save, Radio } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import {
+  X,
+  Car,
+  Users,
+  Volume2,
+  Sliders,
+  CheckCircle2,
+  Radio,
+  Package,
+} from 'lucide-react';
 import RealisticVehicleSVG from '../Branding/RealisticVehicleSVG';
-import { notificationService } from '../../lib/notifications';
 
 interface Seat {
   id: string;
@@ -30,529 +38,307 @@ interface DriverCockpitModalProps {
   onSendMessage?: (msg: string) => void;
 }
 
-const getCategorySeats = (type?: string): Seat[] => {
-  const norm = (type || '').toUpperCase();
+const buildSeatsForType = (type?: string): Seat[] => {
+  const norm = (type || 'SEDAN').toUpperCase();
   if (norm.includes('MOTO')) {
     return [
-      { id: 'c1', label: 'Conductor', type: 'driver', status: 'occupied', x: 1.5, y: 1 },
-      { id: 's1', label: 'P1 Izq', type: 'passenger', status: 'free', x: 1, y: 2 },
-      { id: 's2', label: 'P2 Centro', type: 'passenger', status: 'occupied', x: 1.5, y: 2 },
-      { id: 's3', label: 'P3 Der', type: 'passenger', status: 'free', x: 2, y: 2 }
+      { id: 'drv', label: 'Chofer', type: 'driver', status: 'occupied', x: 50, y: 20 },
+      { id: 'p1', label: 'Asiento 1', type: 'passenger', status: 'free', x: 25, y: 70 },
+      { id: 'p2', label: 'Asiento 2', type: 'passenger', status: 'free', x: 50, y: 70 },
+      { id: 'p3', label: 'Asiento 3', type: 'passenger', status: 'free', x: 75, y: 70 },
     ];
   }
   if (norm.includes('MINIVAN')) {
     return [
-      { id: 'c1', label: 'Chofer', type: 'driver', status: 'occupied', x: 1, y: 1 },
-      { id: 's1', label: 'Copiloto A1', type: 'passenger', status: 'free', x: 2, y: 1 },
-      { id: 's2', label: 'A2 Fila 2 Izq', type: 'passenger', status: 'occupied', x: 1, y: 2 },
-      { id: 's3', label: 'A3 Fila 2 Der', type: 'passenger', status: 'free', x: 2, y: 2 },
-      { id: 's4', label: 'A4 Fila 3 Izq', type: 'passenger', status: 'free', x: 1, y: 3 },
-      { id: 's5', label: 'A5 Fila 3 Centro', type: 'passenger', status: 'free', x: 1.5, y: 3 },
-      { id: 's6', label: 'A6 Fila 3 Der', type: 'passenger', status: 'free', x: 2, y: 3 }
+      { id: 'drv', label: 'Chofer', type: 'driver', status: 'occupied', x: 25, y: 18 },
+      { id: 'cop', label: 'Copiloto', type: 'passenger', status: 'free', x: 75, y: 18 },
+      { id: 'p2', label: 'Fila 2 · Izq', type: 'passenger', status: 'free', x: 25, y: 48 },
+      { id: 'p3', label: 'Fila 2 · Der', type: 'passenger', status: 'free', x: 75, y: 48 },
+      { id: 'p4', label: 'Fila 3 · Izq', type: 'passenger', status: 'free', x: 20, y: 78 },
+      { id: 'p5', label: 'Fila 3 · Cen', type: 'passenger', status: 'free', x: 50, y: 78 },
+      { id: 'p6', label: 'Fila 3 · Der', type: 'passenger', status: 'free', x: 80, y: 78 },
     ];
   }
-  if (norm.includes('COMBI') || norm.includes('BUS')) {
-    return [
-      { id: 'c1', label: 'Chofer', type: 'driver', status: 'occupied', x: 1, y: 1 },
-      { id: 's1', label: 'Copiloto A1', type: 'passenger', status: 'free', x: 3, y: 1 },
-      { id: 's2', label: 'A2', type: 'passenger', status: 'free', x: 1, y: 2 },
-      { id: 's3', label: 'A3', type: 'passenger', status: 'free', x: 2, y: 2 },
-      { id: 's4', label: 'A4', type: 'passenger', status: 'occupied', x: 3, y: 2 },
-      { id: 's5', label: 'A5', type: 'passenger', status: 'free', x: 1, y: 3 },
-      { id: 's6', label: 'A6', type: 'passenger', status: 'occupied', x: 2, y: 3 },
-      { id: 's7', label: 'A7', type: 'passenger', status: 'free', x: 3, y: 3 },
-      { id: 's8', label: 'A8', type: 'passenger', status: 'free', x: 1, y: 4 },
-      { id: 's9', label: 'A9', type: 'passenger', status: 'free', x: 2, y: 4 },
-      { id: 's10', label: 'A10', type: 'passenger', status: 'free', x: 3, y: 4 },
-      { id: 's11', label: 'A11', type: 'passenger', status: 'free', x: 1, y: 5 },
-      { id: 's12', label: 'A12', type: 'passenger', status: 'free', x: 1.6, y: 5 },
-      { id: 's13', label: 'A13', type: 'passenger', status: 'free', x: 2.3, y: 5 },
-      { id: 's14', label: 'A14', type: 'passenger', status: 'free', x: 3, y: 5 }
+  if (norm.includes('COMBI')) {
+    const seats: Seat[] = [
+      { id: 'drv', label: 'Chofer', type: 'driver', status: 'occupied', x: 25, y: 12 },
+      { id: 'cop', label: 'Copiloto', type: 'passenger', status: 'free', x: 75, y: 12 },
     ];
+    for (let i = 1; i <= 12; i++) {
+      seats.push({
+        id: `c${i}`,
+        label: `Asiento ${i}`,
+        type: 'passenger',
+        status: 'free',
+        x: ((i - 1) % 3) * 30 + 20,
+        y: Math.floor((i - 1) / 3) * 20 + 30,
+      });
+    }
+    return seats;
   }
-  // Station Wagon / Probox o Sedán
   return [
-    { id: 'c1', label: 'Conductor', type: 'driver', status: 'occupied', x: 1, y: 1 },
-    { id: 's1', label: 'Copiloto A1', type: 'passenger', status: 'free', x: 2, y: 1 },
-    { id: 's2', label: 'Atrás Izq A2', type: 'passenger', status: 'occupied', x: 1, y: 2 },
-    { id: 's3', label: 'Atrás Centro A3', type: 'passenger', status: 'free', x: 1.5, y: 2 },
-    { id: 's4', label: 'Atrás Der A4', type: 'passenger', status: 'free', x: 2, y: 2 }
+    { id: 'drv', label: 'Chofer', type: 'driver', status: 'occupied', x: 25, y: 24 },
+    { id: 'cop', label: 'Copiloto', type: 'passenger', status: 'free', x: 75, y: 24 },
+    { id: 'p1', label: 'Atrás Izq', type: 'passenger', status: 'free', x: 20, y: 70 },
+    { id: 'p2', label: 'Atrás Cen', type: 'passenger', status: 'free', x: 50, y: 70 },
+    { id: 'p3', label: 'Atrás Der', type: 'passenger', status: 'free', x: 80, y: 70 },
   ];
 };
 
-const normalizeSeats = (input: any, vehicleType?: string): Seat[] => {
-  if (!input) return getCategorySeats(vehicleType);
-  let parsed = input;
-  if (typeof parsed === 'string') {
-    try {
-      parsed = JSON.parse(parsed);
-    } catch {
-      return getCategorySeats(vehicleType);
-    }
-  }
-  if (Array.isArray(parsed) && parsed.length > 0) {
-    return parsed.map((s: any, idx: number) => ({
-      id: s.id || `s${idx}`,
-      label: s.label || `Asiento ${idx + 1}`,
-      type: s.type || 'passenger',
-      status: s.status === 'occupied' ? 'occupied' : 'free',
-      x: typeof s.x === 'number' ? s.x : 1,
-      y: typeof s.y === 'number' ? s.y : 1
-    }));
-  }
-  return getCategorySeats(vehicleType);
-};
+const OPERATIONAL_STATES = [
+  { id: 'DISPONIBLE', label: 'Disponible' },
+  { id: 'EN_RUTA', label: 'En ruta' },
+  { id: 'LLENO', label: 'Unidad llena' },
+  { id: 'FUERA_SERVICIO', label: 'En pausa' },
+];
 
 export default function DriverCockpitModal({
   isOpen,
   onClose,
-  driverName = 'Conductor Autorizado',
-  vehiclePlate = 'SIN-PLACA',
-  vehicleModel = 'Unidad en Ruta',
+  driverName = 'Conductor',
+  vehiclePlate = 'Sin placa',
+  vehicleModel = 'Unidad estándar',
   vehicleType = 'SEDAN',
-  vehicleId,
   initialSeats,
-  hasRegisteredVehicle = true,
   onOpenDesigner,
   onUpdateStatus,
   onUpdateSeats,
-  onSendMessage
 }: DriverCockpitModalProps) {
-  // Estados de conducción
-  const [currentStatus, setCurrentStatus] = useState<'DISPONIBLE' | 'EN_RUTA' | 'LLENO' | 'FUERA_SERVICIO'>('EN_RUTA');
-  const [statusNote, setStatusNote] = useState('Conduciendo ahora');
+  const [seats, setSeats] = useState<Seat[]>(() =>
+    initialSeats && initialSeats.length > 0 ? initialSeats : buildSeatsForType(vehicleType)
+  );
+  const [status, setStatus] = useState('DISPONIBLE');
+  const [cargoLevel, setCargoLevel] = useState<'VACIO' | 'MEDIO' | 'LLENO'>('VACIO');
+  const [voiceEnabled, setVoiceEnabled] = useState(true);
+  const [toast, setToast] = useState<string | null>(null);
 
-  // Disposición 2D de asientos adaptada por tipo de vehículo o cargada de la BD
-  const [activeVehicleType, setActiveVehicleType] = useState<string>(vehicleType || 'SEDAN');
-  const [seats, setSeats] = useState<Seat[]>(() => normalizeSeats(initialSeats, vehicleType));
-
-  React.useEffect(() => {
-    setActiveVehicleType(vehicleType || 'SEDAN');
-  }, [vehicleType]);
-
-  React.useEffect(() => {
-    setSeats(normalizeSeats(initialSeats, vehicleType));
-  }, [vehicleType, initialSeats]);
-
-  const [notification, setNotification] = useState<string | null>(null);
-  const [isPublishing, setIsPublishing] = useState(false);
-
-
-  // Función para cambiar el tipo de unidad en vivo durante el turno
-  const handleQuickChangeVehicle = async (newType: string) => {
-    setActiveVehicleType(newType);
-    const newSeats = getCategorySeats(newType);
-    setSeats(newSeats);
-    showToast(`✓ Unidad cambiada a ${newType}. Asientos actualizados.`);
-    if (onUpdateSeats) onUpdateSeats(newSeats);
-
-    try {
-      const apiUrl = process.env.NEXT_PUBLIC_API_URL || 'https://rutalink-backend.onrender.com';
-      await fetch(`${apiUrl}/api/vehicles/save-design`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          plate: vehiclePlate,
-          brandModel: `Unidad Oficial (${newType})`,
-          vehicleType: newType,
-          seatLayout: newSeats,
-          capacity: newSeats.filter(s => s.type === 'passenger').length
-        })
-      }).catch(() => null);
-    } catch {
-      // Offline fallback
+  useEffect(() => {
+    if (initialSeats && initialSeats.length > 0) {
+      setSeats(initialSeats);
+    } else {
+      setSeats(buildSeatsForType(vehicleType));
     }
-  };
+  }, [initialSeats, vehicleType]);
 
   if (!isOpen) return null;
 
-  const passengerSeats = seats.filter(s => s.type !== 'driver');
-  const occupiedCount = passengerSeats.filter(s => s.status === 'occupied').length;
-  const freeCount = passengerSeats.length - occupiedCount;
+  const passengerSeats = seats.filter((s) => s.type === 'passenger');
+  const freeSeatsCount = passengerSeats.filter((s) => s.status === 'free').length;
 
-  // Alternar asiento en 1 toque
-  const toggleSeat = async (seatId: string) => {
-    const seat = seats.find(s => s.id === seatId);
-    if (!seat || seat.type === 'driver') return;
+  const notify = (text: string) => {
+    setToast(text);
+    setTimeout(() => setToast(null), 2200);
+    if (voiceEnabled && typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      window.speechSynthesis.cancel();
+      const utter = new SpeechSynthesisUtterance(text);
+      utter.lang = 'es-PE';
+      utter.rate = 1.05;
+      window.speechSynthesis.speak(utter);
+    }
+  };
 
-    const newSeats = seats.map(s => {
-      if (s.id === seatId) {
-        return {
-          ...s,
-          status: s.status === 'free' ? ('occupied' as const) : ('free' as const)
-        };
-      }
-      return s;
+  const toggleSeat = (seatId: string) => {
+    const updated: Seat[] = seats.map((s) => {
+      if (s.id !== seatId || s.type === 'driver') return s;
+      const nextStatus: 'free' | 'occupied' = s.status === 'free' ? 'occupied' : 'free';
+      return { ...s, status: nextStatus };
     });
-
-    setSeats(newSeats);
-    const updatedSeat = newSeats.find(s => s.id === seatId);
-
-    // Notificación visual rápida
-    showToast(`${seat.label}: ${updatedSeat?.status === 'occupied' ? 'Ocupado' : 'Libre'}`);
-
-    if (onUpdateSeats) {
-      onUpdateSeats(newSeats);
-    }
-
-    try {
-      const apiUrl = process.env.NEXT_PUBLIC_API_URL || 'https://rutalink-backend.onrender.com';
-      await fetch(`${apiUrl}/api/driver/seats`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ vehicleId, plate: vehiclePlate, seatLayout: newSeats })
-      });
-    } catch (e) {
-      // Offline fallback
-    }
+    setSeats(updated);
+    onUpdateSeats?.(updated);
   };
 
-  // Cambiar estado en 1 toque
-  const handleSelectStatus = async (status: 'DISPONIBLE' | 'EN_RUTA' | 'LLENO' | 'FUERA_SERVICIO', note: string) => {
-    setCurrentStatus(status);
-    setStatusNote(note);
-    showToast(`Estado: ${note}`);
-
-    if (onUpdateStatus) {
-      onUpdateStatus(status, note);
-    }
-
-    try {
-      const apiUrl = process.env.NEXT_PUBLIC_API_URL || 'https://rutalink-backend.onrender.com';
-      await fetch(`${apiUrl}/api/driver/status`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ vehicleId, plate: vehiclePlate, status, contextualNote: note })
-      });
-    } catch (e) {
-      // Offline fallback
-    }
-  };
-
-  // Enviar mensaje rápido
-  const sendCannedMessage = (msg: string) => {
-    showToast(`Mensaje enviado: "${msg}"`);
-    if (onSendMessage) {
-      onSendMessage(msg);
-    }
-  };
-
-  // Guardar y Publicar en Tiempo Real hacia todos los pasajeros y la BD
-  const handlePublishAll = async () => {
-    setIsPublishing(true);
-    try {
-      const apiUrl = process.env.NEXT_PUBLIC_API_URL || 'https://rutalink-backend.onrender.com';
-      await Promise.all([
-        fetch(`${apiUrl}/api/driver/seats`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ vehicleId, plate: vehiclePlate, seatLayout: seats })
-        }).catch(() => null),
-        fetch(`${apiUrl}/api/driver/status`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ vehicleId, plate: vehiclePlate, status: currentStatus, contextualNote: statusNote })
-        }).catch(() => null)
-      ]);
-
-      if (onUpdateSeats) onUpdateSeats(seats);
-      if (onUpdateStatus) onUpdateStatus(currentStatus, statusNote);
-
-      notificationService.playChime('message');
-      showToast('✓ ¡Asientos y estado publicados en vivo a los pasajeros!');
-    } catch {
-      showToast('Actualizado localmente en cabina.');
-    } finally {
-      setIsPublishing(false);
-    }
-  };
-
-  const showToast = (text: string) => {
-    setNotification(text);
-    setTimeout(() => setNotification(null), 2500);
+  const handleStatusChange = (nextStatus: string) => {
+    setStatus(nextStatus);
+    onUpdateStatus?.(nextStatus, `${freeSeatsCount} asientos libres · Maletera ${cargoLevel}`);
+    notify(`Estado actualizado: ${nextStatus.replace('_', ' ')}`);
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/60 backdrop-blur-xs p-0 sm:p-4">
-      <div className="w-full max-w-lg bg-white dark:bg-[#14161a] rounded-t-3xl sm:rounded-3xl shadow-2xl border border-slate-200 dark:border-slate-800 flex flex-col max-h-[92vh] overflow-hidden animate-in slide-in-from-bottom duration-200">
-        
-        {/* Cabecera Móvil de la Cabina */}
-        <div className="px-5 py-4 bg-gradient-to-r from-blue-600 to-indigo-700 text-white flex items-center justify-between">
-          <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-2xl bg-white/20 backdrop-blur-md flex items-center justify-center">
-              <Car className="w-6 h-6 text-white" />
+    <div
+      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/50 p-0 sm:p-6"
+      onClick={onClose}
+    >
+      <div
+        className="w-full sm:max-w-2xl bg-surface text-ink rounded-t-2xl sm:rounded-2xl border border-line shadow-2xl flex flex-col max-h-[92dvh] overflow-hidden"
+        onClick={(e) => e.stopPropagation()}
+      >
+        {/* Cabecera */}
+        <div className="px-6 py-5 border-b border-line flex items-center justify-between gap-4">
+          <div className="flex items-center gap-3.5 min-w-0">
+            <div className="w-11 h-11 rounded-xl bg-brand/10 border border-brand/30 text-brand flex items-center justify-center shrink-0">
+              <Car className="w-5 h-5" />
             </div>
-            <div>
-              <h2 className="text-base font-bold leading-tight">Cabina del Conductor</h2>
-              <p className="text-xs text-blue-100">{driverName} · <span className="font-mono font-bold bg-white/20 px-1.5 py-0.5 rounded text-[11px]">{vehiclePlate}</span></p>
+            <div className="min-w-0">
+              <h2 className="text-lg font-bold text-ink truncate">
+                Cabina en vivo · {vehiclePlate}
+              </h2>
+              <p className="text-sm text-muted truncate">
+                {driverName} · {vehicleModel}
+              </p>
             </div>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="p-2 rounded-full hover:bg-white/20 transition text-white"
-          >
-            <X className="w-5 h-5" />
-          </button>
-        </div>
 
-        {/* Banner de alerta si aún no tiene vehículo registrado en la base de datos */}
-        {!hasRegisteredVehicle && (
-          <div className="bg-amber-500/10 dark:bg-amber-950/40 border-b border-amber-500/30 px-4 py-3 flex items-center justify-between text-xs text-amber-800 dark:text-amber-200">
-            <div className="flex items-center gap-2.5 min-w-0 pr-2">
-              <span className="text-lg shrink-0">🛠️</span>
-              <div className="min-w-0">
-                <strong className="block font-bold">Sin Unidad Vinculada</strong>
-                <span className="text-[11px] opacity-80 block truncate">Registra tu placa y modelo para transmitir asientos en vivo.</span>
-              </div>
-            </div>
+          <div className="flex items-center gap-2 shrink-0">
             {onOpenDesigner && (
               <button
                 type="button"
-                onClick={() => {
-                  onClose();
-                  onOpenDesigner();
-                }}
-                className="px-3 py-1.5 bg-amber-600 hover:bg-amber-700 active:scale-95 text-white font-bold rounded-xl text-xs shrink-0 shadow-xs transition"
+                onClick={onOpenDesigner}
+                className="h-11 px-3.5 rounded-xl border border-line bg-subtle hover:bg-canvas text-sm font-semibold text-ink flex items-center gap-1.5"
               >
-                Diseñar Auto
+                <Sliders className="w-4 h-4" />
+                <span className="hidden sm:inline">Configurar</span>
               </button>
             )}
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Cerrar cabina"
+              className="w-11 h-11 rounded-xl border border-line flex items-center justify-center text-muted hover:text-ink hover:bg-subtle"
+            >
+              <X className="w-5 h-5" />
+            </button>
           </div>
-        )}
-
-        {/* Notificación Toast flotante */}
-        {notification && (
-          <div className="bg-emerald-600 text-white text-xs font-semibold px-4 py-2 text-center animate-in fade-in">
-            ✓ {notification}
-          </div>
-        )}
-
-        {/* Contenido Táctil con Scroll Fluido */}
-        <div className="p-5 overflow-y-auto overscroll-contain touch-scroll space-y-5 pb-12">
-          
-          {/* 1. Selector de Estado Táctil (1 toque) */}
-          <div>
-            <label className="text-xs sm:text-sm font-bold text-slate-700 dark:text-slate-300 uppercase tracking-wider block mb-2.5">
-              ¿Qué estás haciendo ahora? (Toca para cambiar)
-            </label>
-            <div className="grid grid-cols-2 gap-3">
-              <button
-                type="button"
-                onClick={() => handleSelectStatus('EN_RUTA', 'Conduciendo ahora')}
-                className={`p-4 rounded-2xl border text-left transition flex items-center justify-between active:scale-95 ${
-                  currentStatus === 'EN_RUTA'
-                    ? 'border-blue-600 bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 shadow-xs'
-                    : 'border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/50'
-                }`}
-              >
-                <div>
-                  <div className="flex items-center gap-2">
-                    <span className="w-3 h-3 rounded-full bg-blue-600 animate-pulse"></span>
-                    <span className="font-bold text-sm sm:text-base">Conduciendo</span>
-                  </div>
-                  <span className="text-xs text-slate-500 block mt-1">En marcha por la ruta</span>
-                </div>
-                {currentStatus === 'EN_RUTA' && <Check className="w-5 h-5 text-blue-600 shrink-0" />}
-              </button>
-
-              <button
-                type="button"
-                onClick={() => handleSelectStatus('DISPONIBLE', 'Esperando en paradero')}
-                className={`p-4 rounded-2xl border text-left transition flex items-center justify-between active:scale-95 ${
-                  currentStatus === 'DISPONIBLE'
-                    ? 'border-emerald-600 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 shadow-xs'
-                    : 'border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/50'
-                }`}
-              >
-                <div>
-                  <div className="flex items-center gap-2">
-                    <span className="w-3 h-3 rounded-full bg-emerald-600"></span>
-                    <span className="font-bold text-sm sm:text-base">Esperando</span>
-                  </div>
-                  <span className="text-xs text-slate-500 block mt-1">Llenando en paradero</span>
-                </div>
-                {currentStatus === 'DISPONIBLE' && <Check className="w-5 h-5 text-emerald-600 shrink-0" />}
-              </button>
-
-              <button
-                type="button"
-                onClick={() => handleSelectStatus('LLENO', 'Vehículo lleno')}
-                className={`p-4 rounded-2xl border text-left transition flex items-center justify-between active:scale-95 ${
-                  currentStatus === 'LLENO'
-                    ? 'border-rose-600 bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 shadow-xs'
-                    : 'border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/50'
-                }`}
-              >
-                <div>
-                  <div className="flex items-center gap-2">
-                    <span className="w-3 h-3 rounded-full bg-rose-600"></span>
-                    <span className="font-bold text-sm sm:text-base">Lleno</span>
-                  </div>
-                  <span className="text-xs text-slate-500 block mt-1">Completo</span>
-                </div>
-                {currentStatus === 'LLENO' && <Check className="w-5 h-5 text-rose-600 shrink-0" />}
-              </button>
-
-              <button
-                type="button"
-                onClick={() => handleSelectStatus('FUERA_SERVICIO', 'Fuera de turno')}
-                className={`p-4 rounded-2xl border text-left transition flex items-center justify-between active:scale-95 ${
-                  currentStatus === 'FUERA_SERVICIO'
-                    ? 'border-slate-600 bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs'
-                    : 'border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/50'
-                }`}
-              >
-                <div>
-                  <div className="flex items-center gap-2">
-                    <span className="w-3 h-3 rounded-full bg-slate-400"></span>
-                    <span className="font-bold text-sm sm:text-base">Descanso</span>
-                  </div>
-                  <span className="text-xs text-slate-500 block mt-1">Fuera de servicio</span>
-                </div>
-                {currentStatus === 'FUERA_SERVICIO' && <Check className="w-5 h-5 text-slate-700 dark:text-slate-200 shrink-0" />}
-              </button>
-            </div>
-          </div>
-
-          {/* 2. Visualizador Táctil 2D de Asientos (Toca para Libre/Ocupado) */}
-          <div className="bg-slate-50 dark:bg-[#1a1d24] p-4 rounded-3xl border border-slate-200/80 dark:border-slate-800">
-            <div className="flex items-center justify-between mb-3">
-              <div>
-                <h3 className="text-xs font-bold text-slate-900 dark:text-white uppercase tracking-wider">
-                  Control Táctil de Asientos
-                </h3>
-                <p className="text-[11px] text-slate-500">Toca con el dedo cualquier asiento para cambiar su estado</p>
-              </div>
-              <div className="text-right">
-                <span className="text-xs font-bold text-emerald-600 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/50 px-2 py-1 rounded-full border border-emerald-200 dark:border-emerald-800">
-                  {freeCount} libres / {occupiedCount} ocupados
-                </span>
-              </div>
-            </div>
-
-            
-            {/* Selector Rápido de Vehículo del Chofer */}
-            <div className="pt-2">
-              <label className="text-[11px] font-bold text-slate-600 dark:text-slate-400 uppercase tracking-wider block mb-1.5">
-                Cambiar de Vehículo en Servicio:
-              </label>
-              <div className="grid grid-cols-3 sm:grid-cols-5 gap-1.5 text-center">
-                {[
-                  { id: 'SEDAN', label: '🚗 Sedán' },
-                  { id: 'MOTOTAXI', label: '🛺 Mototaxi' },
-                  { id: 'MINIVAN', label: '🚐 Miniván' },
-                  { id: 'COMBI', label: '🚌 Combi' },
-                  { id: 'STATION_WAGON', label: '🚙 Station' }
-                ].map(v => (
-                  <button
-                    key={v.id}
-                    type="button"
-                    onClick={() => handleQuickChangeVehicle(v.id)}
-                    className={`py-1.5 px-1 rounded-xl text-xs font-bold transition border ${
-                      activeVehicleType === v.id
-                        ? 'bg-blue-600 text-white border-blue-600 shadow-xs'
-                        : 'bg-white dark:bg-[#15171c] text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-800 hover:bg-slate-50'
-                    }`}
-                  >
-                    {v.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            {/* Maqueta Fiel del Vehículo SVG Top-Down */}
-            <div className="relative max-w-[280px] mx-auto bg-white dark:bg-[#111317] rounded-3xl p-3 border-2 border-slate-300 dark:border-slate-700 shadow-inner">
-              <RealisticVehicleSVG
-                category={activeVehicleType || 'SEDAN'}
-                seats={seats}
-                onToggleSeat={(id) => toggleSeat(id)}
-                interactive={true}
-                plate={vehiclePlate}
-                className="w-full"
-              />
-            </div>
-
-            {/* Botón táctil para publicar asientos al instante */}
-            <div className="mt-3">
-              <button
-                type="button"
-                onClick={handlePublishAll}
-                disabled={isPublishing}
-                className="w-full py-2.5 px-3 bg-emerald-600 hover:bg-emerald-700 active:scale-98 text-white font-bold text-xs rounded-xl shadow-xs transition flex items-center justify-center gap-1.5"
-              >
-                <Radio className={`w-3.5 h-3.5 ${isPublishing ? 'animate-spin' : 'animate-pulse'}`} />
-                <span>{isPublishing ? 'Emitiendo...' : `Emitir ${freeCount} Asientos Libres en Vivo`}</span>
-              </button>
-            </div>
-          </div>
-
-          {/* 3. Mensajería Rápida para Pasajeros y Despachador (1 toque) */}
-          <div>
-            <label className="text-xs sm:text-sm font-bold text-slate-700 dark:text-slate-300 uppercase tracking-wider block mb-2.5">
-              Mensajes Rápidos a Pasajeros (1 toque)
-            </label>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-              <button
-                type="button"
-                onClick={() => sendCannedMessage('Salgo en 2 minutos')}
-                className="p-3.5 rounded-2xl border border-slate-200 dark:border-slate-800 hover:border-blue-400 bg-white dark:bg-[#16181e] text-left text-xs sm:text-sm font-bold text-slate-700 dark:text-slate-200 transition flex items-center gap-2 active:scale-95"
-              >
-                <Send className="w-4 h-4 text-blue-600 shrink-0" />
-                <span>«Salgo en 2 minutos»</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => sendCannedMessage('Hay tráfico en la Panamericana')}
-                className="p-3.5 rounded-2xl border border-slate-200 dark:border-slate-800 hover:border-amber-400 bg-white dark:bg-[#16181e] text-left text-xs sm:text-sm font-bold text-slate-700 dark:text-slate-200 transition flex items-center gap-2 active:scale-95"
-              >
-                <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
-                <span>«Hay tráfico en Panamericana»</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => sendCannedMessage('Último asiento disponible')}
-                className="p-3.5 rounded-2xl border border-slate-200 dark:border-slate-800 hover:border-emerald-400 bg-white dark:bg-[#16181e] text-left text-xs sm:text-sm font-bold text-slate-700 dark:text-slate-200 transition flex items-center gap-2 active:scale-95"
-              >
-                <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-                <span>«Último asiento disponible»</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => sendCannedMessage('Llegando al Paradero UNAB')}
-                className="p-3.5 rounded-2xl border border-slate-200 dark:border-slate-800 hover:border-indigo-400 bg-white dark:bg-[#16181e] text-left text-xs sm:text-sm font-bold text-slate-700 dark:text-slate-200 transition flex items-center gap-2 active:scale-95"
-              >
-                <Volume2 className="w-4 h-4 text-indigo-600 shrink-0" />
-                <span>«Llegando a paradero UNAB»</span>
-              </button>
-            </div>
-          </div>
-
         </div>
 
-        {/* Pie del modal con botón de Guardar y Publicar en Tiempo Real */}
-        <div className="p-4 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#111317] flex flex-col sm:flex-row items-center gap-2.5">
-          <button
-            type="button"
-            onClick={handlePublishAll}
-            disabled={isPublishing}
-            className="w-full sm:flex-1 py-3.5 px-4 bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white font-bold text-xs sm:text-sm rounded-2xl shadow-lg transition flex items-center justify-center gap-2"
-          >
-            <Radio className={`w-4 h-4 ${isPublishing ? 'animate-spin' : 'animate-pulse'}`} />
-            <span>{isPublishing ? 'Publicando en Vivo...' : '💾 Guardar y Publicar en Tiempo Real'}</span>
-          </button>
-          <button
-            type="button"
-            onClick={onClose}
-            className="w-full sm:w-auto px-6 py-3.5 border border-slate-300 dark:border-slate-700 hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 font-bold text-xs sm:text-sm rounded-2xl transition active:scale-95"
-          >
-            Volver al mapa
-          </button>
-        </div>
+        {/* Contenido */}
+        <div className="flex-1 overflow-y-auto px-6 py-5 space-y-6">
+          {toast && (
+            <div className="p-3.5 rounded-xl bg-brand/10 border border-brand/30 text-brand text-sm font-semibold flex items-center gap-2">
+              <CheckCircle2 className="w-5 h-5 shrink-0" />
+              <span>{toast}</span>
+            </div>
+          )}
 
+          {/* Resumen rápido */}
+          <div className="grid grid-cols-3 gap-3">
+            <div className="p-4 rounded-xl bg-subtle/60 border border-line">
+              <div className="text-xs font-medium text-muted">Asientos libres</div>
+              <div className="text-2xl font-bold text-brand mt-1">
+                {freeSeatsCount} / {passengerSeats.length}
+              </div>
+            </div>
+            <div className="p-4 rounded-xl bg-subtle/60 border border-line">
+              <div className="text-xs font-medium text-muted">Estado</div>
+              <div className="text-base font-bold text-ink mt-1.5 truncate">
+                {status.replace('_', ' ')}
+              </div>
+            </div>
+            <div className="p-4 rounded-xl bg-subtle/60 border border-line flex flex-col justify-between">
+              <div className="text-xs font-medium text-muted">Lectura por voz</div>
+              <button
+                type="button"
+                onClick={() => setVoiceEnabled(!voiceEnabled)}
+                className={`mt-1 h-9 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 border ${
+                  voiceEnabled
+                    ? 'bg-brand text-white border-brand'
+                    : 'bg-surface text-muted border-line'
+                }`}
+              >
+                <Volume2 className="w-4 h-4" />
+                {voiceEnabled ? 'Activa' : 'Silencio'}
+              </button>
+            </div>
+          </div>
+
+          {/* Estado operativo (botones grandes táctiles) */}
+          <div className="space-y-2.5">
+            <h3 className="text-sm font-bold text-ink flex items-center gap-2">
+              <Radio className="w-4 h-4 text-brand" />
+              Estado operativo
+            </h3>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+              {OPERATIONAL_STATES.map((st) => (
+                <button
+                  key={st.id}
+                  type="button"
+                  onClick={() => handleStatusChange(st.id)}
+                  className={`h-12 px-3 rounded-xl border text-sm font-semibold transition-colors ${
+                    status === st.id
+                      ? 'bg-brand text-white border-brand'
+                      : 'bg-surface text-ink border-line hover:bg-subtle'
+                  }`}
+                >
+                  {st.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Plano táctil de asientos + vista del vehículo */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-5 items-start">
+            <div className="space-y-3">
+              <h3 className="text-sm font-bold text-ink flex items-center gap-2">
+                <Users className="w-4 h-4 text-brand" />
+                Toca cada asiento para actualizar
+              </h3>
+              <div className="grid grid-cols-2 gap-2.5">
+                {passengerSeats.map((seat) => {
+                  const isFree = seat.status === 'free';
+                  return (
+                    <button
+                      key={seat.id}
+                      type="button"
+                      onClick={() => toggleSeat(seat.id)}
+                      className={`h-14 px-3.5 rounded-xl border-2 text-left flex items-center justify-between transition-colors ${
+                        isFree
+                          ? 'bg-brand/10 border-brand text-ink'
+                          : 'bg-subtle border-line text-muted'
+                      }`}
+                    >
+                      <span className="text-sm font-semibold truncate">{seat.label}</span>
+                      <span
+                        className={`text-xs font-bold px-2 py-0.5 rounded-md ${
+                          isFree ? 'bg-brand text-white' : 'bg-line text-ink'
+                        }`}
+                      >
+                        {isFree ? 'Libre' : 'Ocupado'}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="p-4 rounded-2xl bg-subtle/50 border border-line flex flex-col items-center justify-center space-y-3">
+              <div className="w-full max-w-[220px]">
+                <RealisticVehicleSVG
+                  category={vehicleType}
+                  seats={seats}
+                  interactive={true}
+                  plate={vehiclePlate}
+                  onToggleSeat={toggleSeat}
+                />
+              </div>
+              <p className="text-xs text-muted text-center">
+                Los pasajeros cercanos ven estos cambios en tiempo real.
+              </p>
+            </div>
+          </div>
+
+          {/* Nivel de maletera / carga */}
+          <div className="space-y-2.5">
+            <h3 className="text-sm font-bold text-ink flex items-center gap-2">
+              <Package className="w-4 h-4 text-amberway" />
+              Espacio en maletera / parrilla
+            </h3>
+            <div className="grid grid-cols-3 gap-2">
+              {(['VACIO', 'MEDIO', 'LLENO'] as const).map((lvl) => (
+                <button
+                  key={lvl}
+                  type="button"
+                  onClick={() => setCargoLevel(lvl)}
+                  className={`h-11 rounded-xl border text-sm font-semibold transition-colors ${
+                    cargoLevel === lvl
+                      ? 'bg-amberway text-white border-amberway'
+                      : 'bg-surface text-ink border-line hover:bg-subtle'
+                  }`}
+                >
+                  {lvl === 'VACIO' ? 'Libre' : lvl === 'MEDIO' ? 'A mitad' : 'Llena'}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
       </div>
     </div>
   );

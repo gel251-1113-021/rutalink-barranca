@@ -1,12 +1,11 @@
-import React from 'react';
-import LoadingSplashScreen from '../components/Branding/LoadingSplashScreen';
-
 export default function Loading() {
   return (
-    <LoadingSplashScreen
-      message="Iniciando cartografía y enrutamiento satelital de Barranca..."
-      subMessage="Red Provincial · UNAB — Supe — Pativilca — Paramonga"
-      fullScreen={true}
-    />
+    <div className="min-h-[100dvh] w-full bg-canvas text-ink flex flex-col items-center justify-center gap-3 p-6">
+      <div className="w-12 h-12 rounded-2xl bg-brand text-white font-extrabold text-xl flex items-center justify-center shadow-sm">
+        R
+      </div>
+      <div className="text-base font-semibold text-ink">RutaLink Perú</div>
+      <div className="text-sm text-muted">Cargando entorno cartográfico…</div>
+    </div>
   );
 }
