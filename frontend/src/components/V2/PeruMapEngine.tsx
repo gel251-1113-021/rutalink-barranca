@@ -1,0 +1,424 @@
+'use client';
+
+import React, { useEffect, useRef, useState } from 'react';
+import * as maplibregl from 'maplibre-gl';
+import { Protocol } from 'pmtiles';
+import { useMapStore } from '../../store/useMapStore';
+import {
+  createProvinceBoundaryGeoJSON,
+  resolveProvinceFromCoords,
+} from '../../lib/geo/peruProvinces';
+import { encodePlusCode } from '../../lib/geo/plusCodes';
+import { StopPoint, VehicleUnit } from '../../types';
+
+interface PeruMapEngineProps {
+  vehicles: VehicleUnit[];
+  stops: StopPoint[];
+  onSelectVehicle?: (vehicle: VehicleUnit) => void;
+  onSelectStop?: (stop: StopPoint) => void;
+  flyToTarget?: { lat: number; lng: number; zoom?: number; ts: number } | null;
+}
+
+// Estilos vectoriales abiertos 100% gratuitos (OpenFreeMap - sin API Key)
+// Cuando se conecte Cloudflare R2 con los 196 .pmtiles, se reemplaza por pmtiles://tiles.tudominio.com/{ubigeo}.pmtiles
+const DAY_STYLE_URL = 'https://tiles.openfreemap.org/styles/liberty';
+const NIGHT_STYLE_URL = 'https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json';
+
+let pmtilesProtocolRegistered = false;
+
+export default function PeruMapEngine({
+  vehicles,
+  stops,
+  onSelectVehicle,
+  onSelectStop,
+  flyToTarget,
+}: PeruMapEngineProps) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const mapRef = useRef<maplibregl.Map | null>(null);
+  const markersRef = useRef<maplibregl.Marker[]>([]);
+  const [mapReady, setMapReady] = useState(false);
+
+  const activeProvince = useMapStore((s) => s.activeProvince);
+  const themeMode = useMapStore((s) => s.themeMode);
+  const toolMode = useMapStore((s) => s.toolMode);
+  const showProvinceBoundary = useMapStore((s) => s.showProvinceBoundary);
+  const showVehiclesLayer = useMapStore((s) => s.showVehiclesLayer);
+  const showStopsLayer = useMapStore((s) => s.showStopsLayer);
+  const userGps = useMapStore((s) => s.userGps);
+  const selectedPoint = useMapStore((s) => s.selectedPoint);
+  const measurePoints = useMapStore((s) => s.measurePoints);
+  const parkingSpot = useMapStore((s) => s.parkingSpot);
+  const customLayers = useMapStore((s) => s.customLayers);
+  const setSelectedPoint = useMapStore((s) => s.setSelectedPoint);
+  const addMeasurePoint = useMapStore((s) => s.addMeasurePoint);
+
+  const toolModeRef = useRef(toolMode);
+  useEffect(() => {
+    toolModeRef.current = toolMode;
+  }, [toolMode]);
+
+  // 1. Inicializar MapLibre GL JS + protocolo PMTiles
+  useEffect(() => {
+    if (!containerRef.current || mapRef.current) return;
+
+    if (!pmtilesProtocolRegistered) {
+      const protocol = new Protocol();
+      maplibregl.addProtocol('pmtiles', protocol.tile);
+      pmtilesProtocolRegistered = true;
+    }
+
+    const map = new maplibregl.Map({
+      container: containerRef.current,
+      style: themeMode === 'night' ? NIGHT_STYLE_URL : DAY_STYLE_URL,
+      center: activeProvince.center,
+      zoom: 13.5,
+      pitch: 0,
+      bearing: 0,
+      maxBounds: [
+        [-82.5, -19.2], // Suroeste Perú
+        [-68.0, 0.5], // Noreste Perú
+      ],
+      attributionControl: false,
+    });
+
+    map.addControl(
+      new maplibregl.AttributionControl({ compact: true }),
+      'bottom-right'
+    );
+    map.addControl(
+      new maplibregl.NavigationControl({ showCompass: true, visualizePitch: true }),
+      'bottom-right'
+    );
+    map.addControl(
+      new maplibregl.ScaleControl({ maxWidth: 120, unit: 'metric' }),
+      'bottom-left'
+    );
+
+    map.on('load', () => {
+      setMapReady(true);
+    });
+
+    map.on('style.load', () => {
+      setMapReady(true);
+    });
+
+    map.on('click', (e: maplibregl.MapMouseEvent) => {
+      const { lat, lng } = e.lngLat;
+      const currentTool = toolModeRef.current;
+
+      if (currentTool === 'measure_distance' || currentTool === 'measure_area') {
+        addMeasurePoint({ lat, lng });
+        return;
+      }
+
+      const resolved = resolveProvinceFromCoords(lat, lng);
+      const plusCode = encodePlusCode(lat, lng, 10);
+      setSelectedPoint({
+        lat,
+        lng,
+        title: `Punto en ${resolved.province.name}`,
+        subtitle: `${resolved.province.department} · UBIGEO ${resolved.province.ubigeo}`,
+        plusCode,
+        provinceUbigeo: resolved.province.ubigeo,
+        provinceName: resolved.province.name,
+      });
+    });
+
+    mapRef.current = map;
+
+    return () => {
+      markersRef.current.forEach((m) => m.remove());
+      markersRef.current = [];
+      map.remove();
+      mapRef.current = null;
+      setMapReady(false);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // 2. Cambiar estilo día/noche limpiamente
+  const prevThemeRef = useRef(themeMode);
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || prevThemeRef.current === themeMode) return;
+    prevThemeRef.current = themeMode;
+    setMapReady(false);
+    map.setStyle(themeMode === 'night' ? NIGHT_STYLE_URL : DAY_STYLE_URL);
+  }, [themeMode]);
+
+  // 3. Volar suavemente cuando cambia la provincia activa
+  const prevUbigeoRef = useRef(activeProvince.ubigeo);
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || prevUbigeoRef.current === activeProvince.ubigeo) return;
+    prevUbigeoRef.current = activeProvince.ubigeo;
+    map.flyTo({
+      center: activeProvince.center,
+      zoom: 13.2,
+      speed: 1.4,
+      essential: true,
+    });
+  }, [activeProvince]);
+
+  // 4. Volar hacia un destino buscado o GPS
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !flyToTarget) return;
+    map.flyTo({
+      center: [flyToTarget.lng, flyToTarget.lat],
+      zoom: flyToTarget.zoom ?? 15.5,
+      speed: 1.5,
+      essential: true,
+    });
+  }, [flyToTarget]);
+
+  // 5. Capa GeoJSON de delimitación provincial + líneas/polígonos de medición
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapReady || !map.isStyleLoaded()) return;
+
+    // A) Delimitación provincial
+    const boundaryData = createProvinceBoundaryGeoJSON(activeProvince);
+    const boundarySrc = map.getSource('active-province-boundary') as maplibregl.GeoJSONSource | undefined;
+
+    if (boundarySrc) {
+      boundarySrc.setData(boundaryData as any);
+    } else {
+      map.addSource('active-province-boundary', {
+        type: 'geojson',
+        data: boundaryData as any,
+      });
+      map.addLayer({
+        id: 'active-province-fill',
+        type: 'fill',
+        source: 'active-province-boundary',
+        paint: {
+          'fill-color': themeMode === 'night' ? '#22C58B' : '#0D7A5F',
+          'fill-opacity': 0.04,
+        },
+      });
+      map.addLayer({
+        id: 'active-province-line',
+        type: 'line',
+        source: 'active-province-boundary',
+        paint: {
+          'line-color': themeMode === 'night' ? '#22C58B' : '#0D7A5F',
+          'line-width': 2.5,
+          'line-dasharray': [4, 3],
+          'line-opacity': 0.75,
+        },
+      });
+    }
+
+    const vis = showProvinceBoundary ? 'visible' : 'none';
+    if (map.getLayer('active-province-fill')) {
+      map.setLayoutProperty('active-province-fill', 'visibility', vis);
+    }
+    if (map.getLayer('active-province-line')) {
+      map.setLayoutProperty('active-province-line', 'visibility', vis);
+    }
+
+    // B) Medición de distancia / área
+    const lineCoords = measurePoints.map((p) => [p.lng, p.lat]);
+    const polygonCoords =
+      toolMode === 'measure_area' && lineCoords.length >= 3
+        ? [[...lineCoords, lineCoords[0]]]
+        : [];
+
+    const measureGeoJson = {
+      type: 'FeatureCollection',
+      features: [
+        ...(lineCoords.length >= 2
+          ? [
+              {
+                type: 'Feature',
+                properties: { kind: 'line' },
+                geometry: { type: 'LineString', coordinates: lineCoords },
+              },
+            ]
+          : []),
+        ...(polygonCoords.length > 0
+          ? [
+              {
+                type: 'Feature',
+                properties: { kind: 'polygon' },
+                geometry: { type: 'Polygon', coordinates: polygonCoords },
+              },
+            ]
+          : []),
+      ],
+    };
+
+    const measureSrc = map.getSource('measure-geometry') as maplibregl.GeoJSONSource | undefined;
+    if (measureSrc) {
+      measureSrc.setData(measureGeoJson as any);
+    } else {
+      map.addSource('measure-geometry', {
+        type: 'geojson',
+        data: measureGeoJson as any,
+      });
+      map.addLayer({
+        id: 'measure-polygon-fill',
+        type: 'fill',
+        source: 'measure-geometry',
+        filter: ['==', '$type', 'Polygon'],
+        paint: {
+          'fill-color': '#D97706',
+          'fill-opacity': 0.2,
+        },
+      });
+      map.addLayer({
+        id: 'measure-line-stroke',
+        type: 'line',
+        source: 'measure-geometry',
+        paint: {
+          'line-color': '#D97706',
+          'line-width': 3.5,
+        },
+      });
+    }
+  }, [mapReady, activeProvince, showProvinceBoundary, measurePoints, toolMode, themeMode]);
+
+  // 6. Marcadores interactivos (GPS, punto seleccionado, medición, parking, paraderos, vehículos, capas My Maps)
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapReady) return;
+
+    markersRef.current.forEach((m) => m.remove());
+    markersRef.current = [];
+
+    // GPS del usuario
+    if (userGps) {
+      const el = document.createElement('div');
+      el.className = 'w-5 h-5 rounded-full bg-[#0D7A5F] border-[3px] border-white shadow-lg ring-4 ring-[#0D7A5F]/25';
+      el.title = 'Tu ubicación actual';
+      const marker = new maplibregl.Marker({ element: el })
+        .setLngLat([userGps.lng, userGps.lat])
+        .addTo(map);
+      markersRef.current.push(marker);
+    }
+
+    // Punto seleccionado
+    if (selectedPoint) {
+      const el = document.createElement('div');
+      el.className =
+        'w-7 h-7 rounded-full bg-[#14171A] text-white border-2 border-white shadow-xl flex items-center justify-center text-xs font-bold cursor-pointer';
+      el.innerHTML = '●';
+      const marker = new maplibregl.Marker({ element: el })
+        .setLngLat([selectedPoint.lng, selectedPoint.lat])
+        .addTo(map);
+      markersRef.current.push(marker);
+    }
+
+    // Estacionamiento guardado
+    if (parkingSpot) {
+      const el = document.createElement('div');
+      el.className =
+        'w-8 h-8 rounded-lg bg-[#D97706] text-white border-2 border-white shadow-lg flex items-center justify-center text-sm font-extrabold';
+      el.textContent = 'P';
+      el.title = parkingSpot.note;
+      const marker = new maplibregl.Marker({ element: el })
+        .setLngLat([parkingSpot.lng, parkingSpot.lat])
+        .addTo(map);
+      markersRef.current.push(marker);
+    }
+
+    // Vértices de medición
+    measurePoints.forEach((pt, idx) => {
+      const el = document.createElement('div');
+      el.className =
+        'w-6 h-6 rounded-full bg-[#D97706] text-white border-2 border-white shadow flex items-center justify-center text-xs font-bold';
+      el.textContent = String(idx + 1);
+      const marker = new maplibregl.Marker({ element: el })
+        .setLngLat([pt.lng, pt.lat])
+        .addTo(map);
+      markersRef.current.push(marker);
+    });
+
+    // Paraderos
+    if (showStopsLayer) {
+      stops.forEach((stop) => {
+        if (!Number.isFinite(stop.latitude) || !Number.isFinite(stop.longitude)) return;
+        const el = document.createElement('button');
+        el.type = 'button';
+        el.className =
+          'px-2.5 py-1 rounded-full bg-white text-[#14171A] border border-[#0D7A5F] shadow-md text-xs font-semibold hover:scale-105 transition-transform whitespace-nowrap';
+        el.textContent = stop.name;
+        el.onclick = (ev) => {
+          ev.stopPropagation();
+          onSelectStop?.(stop);
+        };
+        const marker = new maplibregl.Marker({ element: el })
+          .setLngLat([stop.longitude, stop.latitude])
+          .addTo(map);
+        markersRef.current.push(marker);
+      });
+    }
+
+    // Vehículos activos
+    if (showVehiclesLayer) {
+      vehicles.forEach((v) => {
+        if (!Number.isFinite(v.latitude) || !Number.isFinite(v.longitude)) return;
+        const el = document.createElement('button');
+        el.type = 'button';
+        el.className =
+          'px-2.5 py-1 rounded-lg bg-[#0D7A5F] text-white border-2 border-white shadow-lg text-xs font-bold hover:scale-105 transition-transform whitespace-nowrap';
+        el.textContent = v.plate || 'Unidad';
+        el.onclick = (ev) => {
+          ev.stopPropagation();
+          onSelectVehicle?.(v);
+        };
+        const marker = new maplibregl.Marker({ element: el })
+          .setLngLat([v.longitude, v.latitude])
+          .addTo(map);
+        markersRef.current.push(marker);
+      });
+    }
+
+    // Capas personalizadas (My Maps / CSV)
+    customLayers.forEach((layer) => {
+      if (!layer.visible) return;
+      layer.points.forEach((pt) => {
+        const el = document.createElement('div');
+        el.className = 'w-4 h-4 rounded-full border-2 border-white shadow-md';
+        el.style.backgroundColor = layer.color;
+        el.title = `${layer.name}: ${pt.label}`;
+        const marker = new maplibregl.Marker({ element: el })
+          .setLngLat([pt.lng, pt.lat])
+          .addTo(map);
+        markersRef.current.push(marker);
+      });
+    });
+  }, [
+    mapReady,
+    userGps,
+    selectedPoint,
+    parkingSpot,
+    measurePoints,
+    stops,
+    vehicles,
+    showStopsLayer,
+    showVehiclesLayer,
+    customLayers,
+    onSelectStop,
+    onSelectVehicle,
+  ]);
+
+  return (
+    <div className="relative w-full h-full">
+      <div
+        ref={containerRef}
+        className={`w-full h-full ${
+          toolMode !== 'explore' ? 'cursor-crosshair' : 'cursor-grab active:cursor-grabbing'
+        }`}
+      />
+      {!mapReady && (
+        <div className="absolute inset-0 flex items-center justify-center bg-canvas/80 pointer-events-none z-10">
+          <div className="px-5 py-3 rounded-xl bg-surface border border-line shadow-sm text-sm font-medium text-ink">
+            Cargando cartografía vectorial de {activeProvince.name}…
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

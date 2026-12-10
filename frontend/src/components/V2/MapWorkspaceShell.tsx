@@ -1,0 +1,1273 @@
+'use client';
+
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import dynamic from 'next/dynamic';
+import {
+  Car,
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  Clock,
+  Compass,
+  Copy,
+  Crosshair,
+  Layers,
+  MapPin,
+  MessageSquare,
+  Moon,
+  Navigation,
+  ParkingSquare,
+  Plus,
+  Ruler,
+  Search,
+  Shapes,
+  Sun,
+  Trash2,
+  Undo2,
+  Upload,
+  User,
+  X,
+} from 'lucide-react';
+import { useMapStore } from '../../store/useMapStore';
+import { useAuth } from '../../context/AuthContext';
+import { supabase } from '../../lib/supabase';
+import { StopPoint, VehicleUnit } from '../../types';
+import {
+  getProvinceBBox,
+  getProvinceByUbigeo,
+  PeruProvince,
+  ProvinceHysteresisTracker,
+} from '../../lib/geo/peruProvinces';
+import { parsePeruvianAddress } from '../../lib/geo/addressPeru';
+import { decodePlusCode, encodePlusCode, formatShortPlusCode } from '../../lib/geo/plusCodes';
+import {
+  calculatePathLengthMeters,
+  calculatePolygonAreaSqMeters,
+  estimateMinutes,
+  formatArea,
+  formatDistance,
+} from '../../lib/geo/measure';
+import ProvinceSwitcherModal from './ProvinceSwitcherModal';
+
+// Modales existentes de RutaLink integrados progresivamente
+import AuthModal from '../AuthModal';
+import ProfileModal from '../ProfileModal';
+import DriverCockpitModal from '../Driver/DriverCockpitModal';
+import VehicleDesignerModal from '../VehicleDesigner/VehicleDesignerModal';
+import GroupChatModal from '../Chat/GroupChatModal';
+import ActiveRidesModal from '../Trips/ActiveRidesModal';
+
+const PeruMapEngine = dynamic(() => import('./PeruMapEngine'), {
+  ssr: false,
+  loading: () => (
+    <div className="w-full h-full flex items-center justify-center bg-canvas text-base font-medium text-muted">
+      Iniciando motor cartográfico WebGL…
+    </div>
+  ),
+});
+
+type WorkspaceTab = 'explore' | 'tools' | 'mobility' | 'chronology';
+
+interface SearchResultItem {
+  id: string;
+  title: string;
+  subtitle: string;
+  lat: number;
+  lng: number;
+  plusCode: string;
+}
+
+export default function MapWorkspaceShell() {
+  const { user, profile, isGuest } = useAuth();
+
+  // Estado del mapa (Zustand)
+  const activeProvince = useMapStore((s) => s.activeProvince);
+  const nearbyProvinces = useMapStore((s) => s.nearbyProvinces);
+  const provinceHistory = useMapStore((s) => s.provinceHistory);
+  const provinceBannerMessage = useMapStore((s) => s.provinceBannerMessage);
+  const userGps = useMapStore((s) => s.userGps);
+  const themeMode = useMapStore((s) => s.themeMode);
+  const toolMode = useMapStore((s) => s.toolMode);
+  const showProvinceBoundary = useMapStore((s) => s.showProvinceBoundary);
+  const showVehiclesLayer = useMapStore((s) => s.showVehiclesLayer);
+  const showStopsLayer = useMapStore((s) => s.showStopsLayer);
+  const selectedPoint = useMapStore((s) => s.selectedPoint);
+  const measurePoints = useMapStore((s) => s.measurePoints);
+  const parkingSpot = useMapStore((s) => s.parkingSpot);
+  const customLayers = useMapStore((s) => s.customLayers);
+
+  const setActiveProvince = useMapStore((s) => s.setActiveProvince);
+  const updateGpsPosition = useMapStore((s) => s.updateGpsPosition);
+  const clearProvinceBanner = useMapStore((s) => s.clearProvinceBanner);
+  const setThemeMode = useMapStore((s) => s.setThemeMode);
+  const setToolMode = useMapStore((s) => s.setToolMode);
+  const toggleLayer = useMapStore((s) => s.toggleLayer);
+  const setSelectedPoint = useMapStore((s) => s.setSelectedPoint);
+  const undoMeasurePoint = useMapStore((s) => s.undoMeasurePoint);
+  const clearMeasurePoints = useMapStore((s) => s.clearMeasurePoints);
+  const saveParkingSpot = useMapStore((s) => s.saveParkingSpot);
+  const clearParkingSpot = useMapStore((s) => s.clearParkingSpot);
+  const addCustomLayer = useMapStore((s) => s.addCustomLayer);
+  const toggleCustomLayer = useMapStore((s) => s.toggleCustomLayer);
+  const removeCustomLayer = useMapStore((s) => s.removeCustomLayer);
+
+  // Estado local de UI
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>('explore');
+  const [desktopPanelOpen, setDesktopPanelOpen] = useState(true);
+  const [mobileSheetOpen, setMobileSheetOpen] = useState(false);
+  const [provinceModalOpen, setProvinceModalOpen] = useState(false);
+  const [flyToTarget, setFlyToTarget] = useState<{ lat: number; lng: number; zoom?: number; ts: number } | null>(null);
+
+  // Búsqueda inteligente
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchResults, setSearchResults] = useState<SearchResultItem[]>([]);
+  const [isSearching, setIsSearching] = useState(false);
+  const [copiedCode, setCopiedCode] = useState(false);
+
+  // Datos operativos de movilidad (Supabase)
+  const [vehicles, setVehicles] = useState<VehicleUnit[]>([]);
+  const [stops, setStops] = useState<StopPoint[]>([]);
+
+  // Modales RutaLink
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [profileModalOpen, setProfileModalOpen] = useState(false);
+  const [driverCockpitOpen, setDriverCockpitOpen] = useState(false);
+  const [vehicleDesignerOpen, setVehicleDesignerOpen] = useState(false);
+  const [groupChatOpen, setGroupChatOpen] = useState(false);
+  const [activeRidesOpen, setActiveRidesOpen] = useState(false);
+
+  const hysteresisRef = useRef(new ProvinceHysteresisTracker(activeProvince.ubigeo, 2));
+  const csvInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Sincronizar tema oscuro con clase HTML
+  useEffect(() => {
+    const root = document.documentElement;
+    if (themeMode === 'night') {
+      root.classList.add('dark');
+    } else {
+      root.classList.remove('dark');
+    }
+  }, [themeMode]);
+
+  // Restaurar estacionamiento guardado
+  useEffect(() => {
+    try {
+      const saved = localStorage.getItem('rutalink_parking_spot');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (parsed?.lat && parsed?.lng) {
+          saveParkingSpot(parsed.lat, parsed.lng, parsed.note);
+        }
+      }
+    } catch {
+      // ignorar
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Auto-ocultar aviso de cambio de provincia después de 6 segundos
+  useEffect(() => {
+    if (!provinceBannerMessage) return;
+    const t = setTimeout(() => clearProvinceBanner(), 6000);
+    return () => clearTimeout(t);
+  }, [provinceBannerMessage, clearProvinceBanner]);
+
+  // Cargar vehículos y paraderos reales desde Supabase (graceful fallback si no hay tabla/red)
+  useEffect(() => {
+    let active = true;
+    async function loadMobilityData() {
+      try {
+        const [{ data: vData }, { data: sData }] = await Promise.all([
+          supabase.from('vehicles').select('*').limit(50),
+          supabase.from('stops').select('*').limit(50),
+        ]);
+        if (!active) return;
+        if (Array.isArray(vData)) {
+          setVehicles(vData as unknown as VehicleUnit[]);
+        }
+        if (Array.isArray(sData)) {
+          setStops(sData as unknown as StopPoint[]);
+        }
+      } catch {
+        // Silencioso en modo offline
+      }
+    }
+    loadMobilityData();
+    return () => {
+      active = false;
+    };
+  }, [activeProvince.ubigeo]);
+
+  // Localizar con GPS real del dispositivo + resolución dinámica de provincia con histéresis
+  const handleLocateMe = useCallback(() => {
+    if (!navigator.geolocation) return;
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        const { latitude, longitude } = pos.coords;
+        const evalResult = hysteresisRef.current.evaluate(latitude, longitude, true);
+        if (evalResult.changed) {
+          setActiveProvince(evalResult.province, { lat: latitude, lng: longitude }, 'real');
+        } else {
+          updateGpsPosition(latitude, longitude, 'real');
+        }
+        setFlyToTarget({ lat: latitude, lng: longitude, zoom: 15.5, ts: Date.now() });
+      },
+      () => {
+        // Si el usuario deniega GPS, centramos en la provincia activa
+        setFlyToTarget({
+          lat: activeProvince.center[1],
+          lng: activeProvince.center[0],
+          zoom: 13.5,
+          ts: Date.now(),
+        });
+      },
+      { enableHighAccuracy: true, timeout: 8000 }
+    );
+  }, [activeProvince.center, setActiveProvince, updateGpsPosition]);
+
+  // Búsqueda inteligente (Normalizador Peruano + Plus Codes + Coordenadas + Nominatim acotado a la provincia)
+  const handleSearch = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    const raw = searchQuery.trim();
+    if (!raw) {
+      setSearchResults([]);
+      return;
+    }
+
+    setIsSearching(true);
+    try {
+      const parsed = parsePeruvianAddress(raw);
+
+      // 1. Coordenadas directas
+      if (parsed.isCoordinates && parsed.coords) {
+        const { lat, lng } = parsed.coords;
+        const pc = encodePlusCode(lat, lng);
+        const item: SearchResultItem = {
+          id: 'coord-direct',
+          title: `Coordenada ${parsed.normalized}`,
+          subtitle: `Plus Code ${pc}`,
+          lat,
+          lng,
+          plusCode: pc,
+        };
+        setSearchResults([item]);
+        setFlyToTarget({ lat, lng, zoom: 16, ts: Date.now() });
+        setSelectedPoint({
+          lat,
+          lng,
+          title: item.title,
+          subtitle: item.subtitle,
+          plusCode: pc,
+          provinceUbigeo: activeProvince.ubigeo,
+          provinceName: activeProvince.name,
+        });
+        return;
+      }
+
+      // 2. Plus Code completo
+      if (parsed.isPlusCode) {
+        const decoded = decodePlusCode(parsed.normalized);
+        if (decoded) {
+          const item: SearchResultItem = {
+            id: 'pluscode-direct',
+            title: `Plus Code ${parsed.normalized}`,
+            subtitle: `${decoded.lat.toFixed(5)}, ${decoded.lng.toFixed(5)}`,
+            lat: decoded.lat,
+            lng: decoded.lng,
+            plusCode: parsed.normalized,
+          };
+          setSearchResults([item]);
+          setFlyToTarget({ lat: decoded.lat, lng: decoded.lng, zoom: 17, ts: Date.now() });
+          setSelectedPoint({
+            lat: decoded.lat,
+            lng: decoded.lng,
+            title: item.title,
+            subtitle: item.subtitle,
+            plusCode: parsed.normalized,
+            provinceUbigeo: activeProvince.ubigeo,
+            provinceName: activeProvince.name,
+          });
+          return;
+        }
+      }
+
+      // 3. Búsqueda acotada al Bounding Box de la provincia activa (Nominatim gratuito)
+      const [minLng, minLat, maxLng, maxLat] = getProvinceBBox(activeProvince, 4);
+      const q = `${parsed.normalized}, ${activeProvince.name}, ${activeProvince.department}, Peru`;
+      const url = `https://nominatim.openstreetmap.org/search?format=json&limit=6&countrycodes=pe&viewbox=${minLng},${maxLat},${maxLng},${minLat}&bounded=1&q=${encodeURIComponent(
+        q
+      )}`;
+
+      const res = await fetch(url, {
+        headers: { 'Accept-Language': 'es-PE,es' },
+      });
+      if (res.ok) {
+        const data = await res.json();
+        const mapped: SearchResultItem[] = (data || []).map((r: any) => {
+          const lat = parseFloat(r.lat);
+          const lng = parseFloat(r.lon);
+          return {
+            id: String(r.place_id),
+            title: r.name || r.display_name.split(',')[0],
+            subtitle: r.display_name,
+            lat,
+            lng,
+            plusCode: encodePlusCode(lat, lng),
+          };
+        });
+        setSearchResults(mapped);
+      }
+    } catch {
+      setSearchResults([]);
+    } finally {
+      setIsSearching(false);
+    }
+  };
+
+  // Importación CSV (My Maps ligero 100% en cliente)
+  const handleCsvUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const text = String(reader.result || '');
+      const lines = text.split(/\r?\n/).filter((l) => l.trim().length > 0);
+      const points: Array<{ lat: number; lng: number; label: string }> = [];
+
+      lines.forEach((line, index) => {
+        const cols = line.split(/[,;]/).map((c) => c.trim().replace(/^"|"$/g, ''));
+        if (cols.length < 2) return;
+        // Acepta formato (nombre, lat, lng) o (lat, lng, nombre)
+        const lat1 = parseFloat(cols[1]);
+        const lng1 = parseFloat(cols[2]);
+        const lat0 = parseFloat(cols[0]);
+        const lng0 = parseFloat(cols[1]);
+
+        if (!Number.isNaN(lat1) && !Number.isNaN(lng1) && Math.abs(lat1) <= 90) {
+          points.push({ label: cols[0] || `Punto ${index + 1}`, lat: lat1, lng: lng1 });
+        } else if (!Number.isNaN(lat0) && !Number.isNaN(lng0) && Math.abs(lat0) <= 90) {
+          points.push({ label: cols[2] || `Punto ${index + 1}`, lat: lat0, lng: lng0 });
+        }
+      });
+
+      if (points.length > 0) {
+        const colors = ['#0D7A5F', '#D97706', '#2563EB', '#DC2626', '#7C3AED'];
+        addCustomLayer({
+          id: `csv_${Date.now()}`,
+          name: file.name.replace(/\.csv$/i, ''),
+          visible: true,
+          color: colors[customLayers.length % colors.length],
+          points,
+        });
+        setFlyToTarget({ lat: points[0].lat, lng: points[0].lng, zoom: 14, ts: Date.now() });
+      }
+    };
+    reader.readAsText(file);
+    e.target.value = '';
+  };
+
+  // Cálculos de medición en tiempo real
+  const measuredDistance = useMemo(
+    () => calculatePathLengthMeters(measurePoints),
+    [measurePoints]
+  );
+  const measuredArea = useMemo(
+    () => calculatePolygonAreaSqMeters(measurePoints),
+    [measurePoints]
+  );
+
+  const handleCopyPlusCode = (code: string) => {
+    navigator.clipboard?.writeText(code);
+    setCopiedCode(true);
+    setTimeout(() => setCopiedCode(false), 1800);
+  };
+
+  const quickRouteProvinces = useMemo(
+    () =>
+      ['1502', '1508', '0211', '1501']
+        .map((u) => getProvinceByUbigeo(u))
+        .filter(Boolean),
+    []
+  );
+
+  // Contenido interno del panel (compartido limpiamente entre Desktop Sidebar y Mobile Sheet)
+  const renderPanelContent = () => (
+    <div className="flex flex-col h-full">
+      {/* Pestañas principales — legibles, con buen espaciado */}
+      <div className="grid grid-cols-4 gap-1 p-1.5 rounded-xl bg-subtle border border-line shrink-0">
+        {(
+          [
+            { id: 'explore', label: 'Explorar', icon: Search },
+            { id: 'tools', label: 'Mapa', icon: Ruler },
+            { id: 'mobility', label: 'Movilidad', icon: Car },
+            { id: 'chronology', label: 'Mi Día', icon: Clock },
+          ] as const
+        ).map((tab) => {
+          const Icon = tab.icon;
+          const active = activeTab === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => setActiveTab(tab.id)}
+              className={`h-11 rounded-lg flex flex-col sm:flex-row items-center justify-center gap-1.5 text-xs sm:text-sm font-semibold transition-colors ${
+                active
+                  ? 'bg-surface text-brand shadow-sm border border-line'
+                  : 'text-muted hover:text-ink'
+              }`}
+            >
+              <Icon className="w-4 h-4 shrink-0" />
+              <span>{tab.label}</span>
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Cuerpo con scroll limpio */}
+      <div className="flex-1 overflow-y-auto pt-4 space-y-5 pr-0.5">
+        {activeTab === 'explore' && (
+          <>
+            {/* Buscador inteligente provincial */}
+            <form onSubmit={handleSearch} className="space-y-2.5">
+              <label className="block text-sm font-semibold text-ink">
+                Buscar en {activeProvince.name}
+              </label>
+              <div className="relative flex gap-2">
+                <div className="relative flex-1">
+                  <Search className="w-5 h-5 text-muted absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="text"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="Jr., Av., Mz., Plus Code o lugar…"
+                    className="w-full h-12 pl-11 pr-10 rounded-xl bg-subtle/60 border border-line text-base text-ink placeholder:text-muted focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand"
+                  />
+                  {searchQuery && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSearchQuery('');
+                        setSearchResults([]);
+                      }}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 w-8 h-8 rounded-lg flex items-center justify-center text-muted hover:text-ink"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  )}
+                </div>
+                <button
+                  type="submit"
+                  disabled={isSearching}
+                  className="h-12 px-4 rounded-xl bg-brand hover:bg-brand-hover text-white text-sm font-semibold transition-colors shrink-0 disabled:opacity-60"
+                >
+                  {isSearching ? '…' : 'Ir'}
+                </button>
+              </div>
+              <p className="text-[13px] text-muted leading-relaxed">
+                Soporta direcciones peruanas (<span className="font-mono">Av.</span>, <span className="font-mono">Jr.</span>, <span className="font-mono">Mz.</span>, <span className="font-mono">AA.HH.</span>), Plus Codes y coordenadas.
+              </p>
+            </form>
+
+            {/* Resultados de búsqueda */}
+            {searchResults.length > 0 && (
+              <div className="space-y-2">
+                <div className="text-sm font-semibold text-ink">
+                  Resultados ({searchResults.length})
+                </div>
+                <div className="space-y-2">
+                  {searchResults.map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => {
+                        setFlyToTarget({ lat: item.lat, lng: item.lng, zoom: 16.5, ts: Date.now() });
+                        setSelectedPoint({
+                          lat: item.lat,
+                          lng: item.lng,
+                          title: item.title,
+                          subtitle: item.subtitle,
+                          plusCode: item.plusCode,
+                          provinceUbigeo: activeProvince.ubigeo,
+                          provinceName: activeProvince.name,
+                        });
+                        setMobileSheetOpen(false);
+                      }}
+                      className="w-full text-left p-3.5 rounded-xl bg-subtle/50 hover:bg-subtle border border-line transition-colors"
+                    >
+                      <div className="text-base font-semibold text-ink">{item.title}</div>
+                      <div className="text-sm text-muted line-clamp-2 mt-0.5">{item.subtitle}</div>
+                      <div className="mt-2 inline-flex items-center gap-1.5 font-mono text-xs px-2.5 py-1 rounded-md bg-surface border border-line text-brand font-medium">
+                        <MapPin className="w-3.5 h-3.5" />
+                        {formatShortPlusCode(item.plusCode, activeProvince.name)}
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Tarjeta de Punto Seleccionado en el Mapa */}
+            {selectedPoint && (
+              <div className="p-4 rounded-2xl bg-subtle/50 border border-line space-y-3">
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <div className="text-base font-bold text-ink">{selectedPoint.title}</div>
+                    {selectedPoint.subtitle && (
+                      <div className="text-sm text-muted mt-0.5">{selectedPoint.subtitle}</div>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedPoint(null)}
+                    className="w-9 h-9 rounded-lg flex items-center justify-center text-muted hover:text-ink hover:bg-surface"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                {/* Plus Code + Coordenadas */}
+                <div className="p-3 rounded-xl bg-surface border border-line flex items-center justify-between gap-2">
+                  <div>
+                    <div className="text-xs font-medium text-muted">Plus Code oficial</div>
+                    <div className="font-mono text-base font-semibold text-ink mt-0.5">
+                      {selectedPoint.plusCode}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleCopyPlusCode(selectedPoint.plusCode)}
+                    className="h-10 px-3 rounded-lg border border-line bg-subtle hover:bg-canvas text-sm font-semibold text-ink flex items-center gap-1.5"
+                  >
+                    {copiedCode ? <Check className="w-4 h-4 text-brand" /> : <Copy className="w-4 h-4" />}
+                    <span>{copiedCode ? 'Copiado' : 'Copiar'}</span>
+                  </button>
+                </div>
+
+                <div className="flex items-center justify-between text-sm text-muted font-mono">
+                  <span>Lat: {selectedPoint.lat.toFixed(5)}</span>
+                  <span>Lng: {selectedPoint.lng.toFixed(5)}</span>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    saveParkingSpot(selectedPoint.lat, selectedPoint.lng, `Estacionado en ${selectedPoint.provinceName}`);
+                  }}
+                  className="w-full h-11 rounded-xl bg-surface hover:bg-canvas border border-line text-sm font-semibold text-ink flex items-center justify-center gap-2 transition-colors"
+                >
+                  <ParkingSquare className="w-4 h-4 text-amberway" />
+                  Guardar como estacionamiento
+                </button>
+              </div>
+            )}
+
+            {/* Provincias vecinas (precarga inteligente) */}
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between">
+                <span className="text-sm font-semibold text-ink">Provincias vecinas</span>
+                <button
+                  type="button"
+                  onClick={() => setProvinceModalOpen(true)}
+                  className="text-sm font-semibold text-brand hover:underline"
+                >
+                  Ver las 196 →
+                </button>
+              </div>
+              <div className="grid grid-cols-1 gap-2">
+                {nearbyProvinces.map((np) => (
+                  <button
+                    key={np.ubigeo}
+                    type="button"
+                    onClick={() => setActiveProvince(np, { lat: np.center[1], lng: np.center[0] }, 'simulated')}
+                    className="w-full px-4 py-3 rounded-xl bg-surface hover:bg-subtle border border-line flex items-center justify-between transition-colors"
+                  >
+                    <div className="text-left">
+                      <div className="text-sm font-semibold text-ink">{np.name}</div>
+                      <div className="text-[13px] text-muted">{np.department}</div>
+                    </div>
+                    <span className="font-mono text-xs px-2.5 py-1 rounded-md bg-subtle text-muted">
+                      {np.ubigeo}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          </>
+        )}
+
+        {activeTab === 'tools' && (
+          <div className="space-y-5">
+            {/* Medición de distancias y áreas */}
+            <div className="space-y-3">
+              <h3 className="text-base font-bold text-ink">Medir en el mapa</h3>
+              <p className="text-sm text-muted">
+                Activa una herramienta y toca varios puntos directamente sobre el mapa.
+              </p>
+              <div className="grid grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setToolMode(toolMode === 'measure_distance' ? 'explore' : 'measure_distance');
+                    setMobileSheetOpen(false);
+                  }}
+                  className={`h-12 px-3 rounded-xl border text-sm font-semibold flex items-center justify-center gap-2 transition-colors ${
+                    toolMode === 'measure_distance'
+                      ? 'bg-amberway text-white border-amberway'
+                      : 'bg-surface text-ink border-line hover:bg-subtle'
+                  }`}
+                >
+                  <Ruler className="w-4 h-4" />
+                  Distancia
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setToolMode(toolMode === 'measure_area' ? 'explore' : 'measure_area');
+                    setMobileSheetOpen(false);
+                  }}
+                  className={`h-12 px-3 rounded-xl border text-sm font-semibold flex items-center justify-center gap-2 transition-colors ${
+                    toolMode === 'measure_area'
+                      ? 'bg-amberway text-white border-amberway'
+                      : 'bg-surface text-ink border-line hover:bg-subtle'
+                  }`}
+                >
+                  <Shapes className="w-4 h-4" />
+                  Área / Terreno
+                </button>
+              </div>
+
+              {measurePoints.length > 0 && (
+                <div className="p-4 rounded-xl bg-amberway/10 border border-amberway/30 space-y-3">
+                  <div className="flex items-center justify-between">
+                    <span className="text-sm font-semibold text-ink">
+                      {measurePoints.length} puntos marcados
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={undoMeasurePoint}
+                        className="h-9 px-2.5 rounded-lg bg-surface border border-line text-sm font-medium text-ink flex items-center gap-1"
+                      >
+                        <Undo2 className="w-4 h-4" />
+                        Deshacer
+                      </button>
+                      <button
+                        type="button"
+                        onClick={clearMeasurePoints}
+                        className="h-9 px-2.5 rounded-lg bg-surface border border-line text-sm font-medium text-red-600 flex items-center gap-1"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                        Limpiar
+                      </button>
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-2 gap-3">
+                    <div className="p-3 rounded-lg bg-surface border border-line">
+                      <div className="text-xs text-muted">Longitud total</div>
+                      <div className="font-mono text-lg font-bold text-ink mt-0.5">
+                        {formatDistance(measuredDistance)}
+                      </div>
+                      <div className="text-xs text-muted mt-0.5">
+                        ~{estimateMinutes(measuredDistance, 'pie')} min a pie
+                      </div>
+                    </div>
+                    {toolMode === 'measure_area' && measurePoints.length >= 3 && (
+                      <div className="p-3 rounded-lg bg-surface border border-line">
+                        <div className="text-xs text-muted">Superficie</div>
+                        <div className="font-mono text-lg font-bold text-ink mt-0.5">
+                          {formatArea(measuredArea)}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Capas visibles */}
+            <div className="space-y-2.5">
+              <h3 className="text-base font-bold text-ink flex items-center gap-2">
+                <Layers className="w-4 h-4 text-brand" />
+                Capas del mapa
+              </h3>
+              {[
+                { key: 'boundary' as const, label: 'Límite operativo de provincia', checked: showProvinceBoundary },
+                { key: 'stops' as const, label: 'Paraderos y zonas seguras', checked: showStopsLayer },
+                { key: 'vehicles' as const, label: 'Unidades en circulación', checked: showVehiclesLayer },
+              ].map((layer) => (
+                <label
+                  key={layer.key}
+                  className="flex items-center justify-between px-4 py-3.5 rounded-xl bg-surface border border-line cursor-pointer hover:bg-subtle/50"
+                >
+                  <span className="text-sm font-medium text-ink">{layer.label}</span>
+                  <input
+                    type="checkbox"
+                    checked={layer.checked}
+                    onChange={() => toggleLayer(layer.key)}
+                    className="w-5 h-5 accent-[#0D7A5F] rounded"
+                  />
+                </label>
+              ))}
+            </div>
+
+            {/* Estacionamiento guardado */}
+            <div className="space-y-2.5">
+              <h3 className="text-base font-bold text-ink">Estacionamiento guardado</h3>
+              {parkingSpot ? (
+                <div className="p-4 rounded-xl bg-surface border border-line space-y-3">
+                  <div className="flex items-center justify-between">
+                    <span className="text-sm font-semibold text-ink">{parkingSpot.note}</span>
+                    <button
+                      type="button"
+                      onClick={clearParkingSpot}
+                      className="text-sm text-red-600 font-medium hover:underline"
+                    >
+                      Borrar
+                    </button>
+                  </div>
+                  <div className="font-mono text-sm text-muted">{parkingSpot.plusCode}</div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setFlyToTarget({ lat: parkingSpot.lat, lng: parkingSpot.lng, zoom: 17, ts: Date.now() });
+                      setMobileSheetOpen(false);
+                    }}
+                    className="w-full h-11 rounded-xl bg-brand text-white text-sm font-semibold"
+                  >
+                    Ubicar mi vehículo
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = userGps || { lat: activeProvince.center[1], lng: activeProvince.center[0] };
+                    saveParkingSpot(target.lat, target.lng, `Estacionado en ${activeProvince.name}`);
+                  }}
+                  className="w-full h-12 rounded-xl bg-surface hover:bg-subtle border border-line text-sm font-semibold text-ink flex items-center justify-center gap-2"
+                >
+                  <ParkingSquare className="w-4 h-4 text-amberway" />
+                  Guardar ubicación actual
+                </button>
+              )}
+            </div>
+
+            {/* Importación My Maps (CSV) */}
+            <div className="space-y-2.5">
+              <h3 className="text-base font-bold text-ink">Mis capas personalizadas (CSV)</h3>
+              <p className="text-sm text-muted">
+                Importa un archivo CSV con columnas <span className="font-mono">nombre,lat,lng</span> para ver tus propios puntos en el mapa.
+              </p>
+              <input
+                ref={csvInputRef}
+                type="file"
+                accept=".csv,text/csv"
+                onChange={handleCsvUpload}
+                className="hidden"
+              />
+              <button
+                type="button"
+                onClick={() => csvInputRef.current?.click()}
+                className="w-full h-12 rounded-xl bg-surface hover:bg-subtle border border-dashed border-line text-sm font-semibold text-ink flex items-center justify-center gap-2"
+              >
+                <Upload className="w-4 h-4 text-brand" />
+                Importar archivo CSV
+              </button>
+
+              {customLayers.map((cl) => (
+                <div
+                  key={cl.id}
+                  className="px-4 py-3 rounded-xl bg-surface border border-line flex items-center justify-between gap-2"
+                >
+                  <label className="flex items-center gap-3 cursor-pointer min-w-0">
+                    <input
+                      type="checkbox"
+                      checked={cl.visible}
+                      onChange={() => toggleCustomLayer(cl.id)}
+                      className="w-4 h-4 accent-[#0D7A5F]"
+                    />
+                    <span
+                      className="w-3 h-3 rounded-full shrink-0"
+                      style={{ backgroundColor: cl.color }}
+                    />
+                    <span className="text-sm font-medium text-ink truncate">
+                      {cl.name} ({cl.points.length})
+                    </span>
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => removeCustomLayer(cl.id)}
+                    className="w-9 h-9 rounded-lg flex items-center justify-center text-muted hover:text-red-600"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {activeTab === 'mobility' && (
+          <div className="space-y-4">
+            <div className="p-4 rounded-2xl bg-subtle/60 border border-line">
+              <div className="text-sm font-semibold text-ink">
+                Red de Movilidad — {activeProvince.name}
+              </div>
+              <div className="grid grid-cols-2 gap-3 mt-3">
+                <div className="p-3 rounded-xl bg-surface border border-line">
+                  <div className="text-xs text-muted">Unidades activas</div>
+                  <div className="text-2xl font-bold text-ink mt-0.5">{vehicles.length}</div>
+                </div>
+                <div className="p-3 rounded-xl bg-surface border border-line">
+                  <div className="text-xs text-muted">Paraderos</div>
+                  <div className="text-2xl font-bold text-ink mt-0.5">{stops.length}</div>
+                </div>
+              </div>
+            </div>
+
+            <div className="space-y-2.5">
+              <button
+                type="button"
+                onClick={() => (isGuest ? setAuthModalOpen(true) : setActiveRidesOpen(true))}
+                className="w-full h-12 px-4 rounded-xl bg-brand hover:bg-brand-hover text-white text-sm font-semibold flex items-center justify-between transition-colors"
+              >
+                <span className="flex items-center gap-2.5">
+                  <Navigation className="w-4 h-4" />
+                  Solicitar o pactar carrera
+                </span>
+                <ChevronRight className="w-4 h-4" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => (isGuest ? setAuthModalOpen(true) : setGroupChatOpen(true))}
+                className="w-full h-12 px-4 rounded-xl bg-surface hover:bg-subtle border border-line text-ink text-sm font-semibold flex items-center justify-between transition-colors"
+              >
+                <span className="flex items-center gap-2.5">
+                  <MessageSquare className="w-4 h-4 text-brand" />
+                  Chat comunitario y comités
+                </span>
+                <ChevronRight className="w-4 h-4" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => (isGuest ? setAuthModalOpen(true) : setDriverCockpitOpen(true))}
+                className="w-full h-12 px-4 rounded-xl bg-surface hover:bg-subtle border border-line text-ink text-sm font-semibold flex items-center justify-between transition-colors"
+              >
+                <span className="flex items-center gap-2.5">
+                  <Car className="w-4 h-4 text-amberway" />
+                  Cabina en vivo del conductor
+                </span>
+                <ChevronRight className="w-4 h-4" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => (isGuest ? setAuthModalOpen(true) : setVehicleDesignerOpen(true))}
+                className="w-full h-12 px-4 rounded-xl bg-surface hover:bg-subtle border border-line text-ink text-sm font-semibold flex items-center justify-between transition-colors"
+              >
+                <span className="flex items-center gap-2.5">
+                  <Plus className="w-4 h-4 text-brand" />
+                  Configurar mi vehículo SVG
+                </span>
+                <ChevronRight className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+        )}
+
+        {activeTab === 'chronology' && (
+          <div className="space-y-5">
+            <div className="space-y-2">
+              <h3 className="text-base font-bold text-ink">Recorrido multi-provincia de hoy</h3>
+              <p className="text-sm text-muted">
+                Tu cuenta nunca queda encerrada en una sola provincia. Cada cambio territorial queda registrado con su código UBIGEO.
+              </p>
+            </div>
+
+            {/* Simulador rápido de viaje interprovincial */}
+            <div className="p-4 rounded-2xl bg-subtle/60 border border-line space-y-2.5">
+              <div className="text-sm font-semibold text-ink">
+                Probar cruce entre provincias
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                {quickRouteProvinces.map((p) => {
+                  const isCurrent = p.ubigeo === activeProvince.ubigeo;
+                  return (
+                    <button
+                      key={p.ubigeo}
+                      type="button"
+                      onClick={() =>
+                        setActiveProvince(p, { lat: p.center[1], lng: p.center[0] }, 'simulated')
+                      }
+                      className={`h-11 px-3 rounded-xl border text-sm font-semibold transition-colors flex items-center justify-between ${
+                        isCurrent
+                          ? 'bg-brand text-white border-brand'
+                          : 'bg-surface text-ink border-line hover:bg-canvas'
+                      }`}
+                    >
+                      <span className="truncate">{p.name}</span>
+                      <span className={`font-mono text-xs ${isCurrent ? 'text-white/80' : 'text-muted'}`}>
+                        {p.ubigeo}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Línea de tiempo del día */}
+            <div className="space-y-2.5">
+              <div className="text-sm font-semibold text-ink">
+                Bitácora de hoy ({provinceHistory.length})
+              </div>
+              <div className="space-y-2">
+                {[...provinceHistory].reverse().map((entry, idx) => (
+                  <div
+                    key={`${entry.ubigeo}-${entry.enteredAt}-${idx}`}
+                    className="p-3.5 rounded-xl bg-surface border border-line flex items-center justify-between gap-3"
+                  >
+                    <div>
+                      <div className="text-sm font-bold text-ink">{entry.name}</div>
+                      <div className="text-[13px] text-muted">
+                        {entry.department} ·{' '}
+                        {new Date(entry.enteredAt).toLocaleTimeString('es-PE', {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        })}
+                      </div>
+                    </div>
+                    <span className="font-mono text-xs px-2.5 py-1 rounded-md bg-subtle text-muted">
+                      {entry.ubigeo}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+
+  return (
+    <div className="relative w-full h-[100dvh] overflow-hidden bg-canvas text-ink">
+      {/* 1. MOTOR CARTOGRÁFICO WEBGL A PANTALLA COMPLETA */}
+      <div className="absolute inset-0 z-0">
+        <PeruMapEngine
+          vehicles={vehicles}
+          stops={stops}
+          flyToTarget={flyToTarget}
+          onSelectStop={(stop) => {
+            setSelectedPoint({
+              lat: stop.latitude,
+              lng: stop.longitude,
+              title: stop.name,
+              subtitle: stop.address_reference || 'Paradero registrado',
+              plusCode: encodePlusCode(stop.latitude, stop.longitude),
+              provinceUbigeo: activeProvince.ubigeo,
+              provinceName: activeProvince.name,
+            });
+          }}
+          onSelectVehicle={(v) => {
+            setSelectedPoint({
+              lat: v.latitude,
+              lng: v.longitude,
+              title: `${v.brand_model || 'Unidad'} · ${v.plate}`,
+              subtitle: `Conductor: ${v.driver_name || 'Activo'} · Estado: ${v.status}`,
+              plusCode: encodePlusCode(v.latitude, v.longitude),
+              provinceUbigeo: activeProvince.ubigeo,
+              provinceName: activeProvince.name,
+            });
+          }}
+        />
+      </div>
+
+      {/* 2. BANNER DE TRANSICIÓN AUTOMÁTICA MULTI-PROVINCIA */}
+      {provinceBannerMessage && (
+        <div className="fixed top-20 lg:top-5 left-1/2 -translate-x-1/2 z-30 max-w-md w-[calc(100%-2rem)]">
+          <div className="px-4 py-3 rounded-xl bg-ink text-white shadow-xl flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 text-sm font-medium">
+              <Compass className="w-5 h-5 text-brand-dark shrink-0" />
+              <span>{provinceBannerMessage}</span>
+            </div>
+            <button
+              type="button"
+              onClick={clearProvinceBanner}
+              className="w-8 h-8 rounded-lg flex items-center justify-center hover:bg-white/10 shrink-0"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* 3. BARRA SUPERIOR MÓVIL / TABLET (< 1024px) */}
+      <header className="lg:hidden fixed top-3 inset-x-3 z-20 flex items-center gap-2">
+        <button
+          type="button"
+          onClick={() => setProvinceModalOpen(true)}
+          className="h-12 px-3.5 rounded-xl bg-surface border border-line shadow-md flex items-center gap-2.5 min-w-0 flex-1 text-left"
+        >
+          <span className="w-8 h-8 rounded-lg bg-brand text-white font-bold text-sm flex items-center justify-center shrink-0">
+            R
+          </span>
+          <div className="min-w-0 flex-1">
+            <div className="text-sm font-bold text-ink truncate leading-tight">
+              {activeProvince.name}
+            </div>
+            <div className="text-xs text-muted truncate">
+              {activeProvince.department} · UBIGEO {activeProvince.ubigeo}
+            </div>
+          </div>
+        </button>
+
+        <button
+          type="button"
+          onClick={handleLocateMe}
+          aria-label="Mi ubicación GPS"
+          className="w-12 h-12 rounded-xl bg-surface border border-line shadow-md flex items-center justify-center text-ink shrink-0"
+        >
+          <Crosshair className="w-5 h-5 text-brand" />
+        </button>
+
+        <button
+          type="button"
+          onClick={() => (isGuest ? setAuthModalOpen(true) : setProfileModalOpen(true))}
+          aria-label="Cuenta"
+          className="w-12 h-12 rounded-xl bg-surface border border-line shadow-md flex items-center justify-center text-ink shrink-0"
+        >
+          <User className="w-5 h-5" />
+        </button>
+      </header>
+
+      {/* 4. PANEL LATERAL FLOTANTE EN ESCRITORIO (>= 1024px) */}
+      <aside
+        className={`hidden lg:flex fixed top-4 left-4 bottom-4 z-20 transition-all duration-200 ${
+          desktopPanelOpen ? 'w-[400px]' : 'w-0 pointer-events-none'
+        }`}
+      >
+        {desktopPanelOpen && (
+          <div className="w-full h-full bg-surface border border-line rounded-2xl shadow-xl flex flex-col overflow-hidden">
+            {/* Cabecera de marca humana y clara */}
+            <div className="px-5 py-4 border-b border-line flex items-center justify-between gap-3 shrink-0">
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="w-10 h-10 rounded-xl bg-brand text-white font-extrabold text-lg flex items-center justify-center shrink-0">
+                  R
+                </div>
+                <div className="min-w-0">
+                  <div className="text-lg font-extrabold tracking-tight text-ink leading-none">
+                    RutaLink
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setProvinceModalOpen(true)}
+                    className="mt-1 inline-flex items-center gap-1.5 text-sm font-medium text-brand hover:underline"
+                  >
+                    <MapPin className="w-3.5 h-3.5" />
+                    <span className="truncate">
+                      {activeProvince.name} ({activeProvince.ubigeo})
+                    </span>
+                  </button>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setDesktopPanelOpen(false)}
+                aria-label="Ocultar panel"
+                className="w-10 h-10 rounded-xl border border-line flex items-center justify-center text-muted hover:text-ink hover:bg-subtle shrink-0"
+              >
+                <ChevronLeft className="w-5 h-5" />
+              </button>
+            </div>
+
+            {/* Contenido del panel */}
+            <div className="flex-1 overflow-hidden p-5">{renderPanelContent()}</div>
+          </div>
+        )}
+      </aside>
+
+      {/* Botón para reabrir panel en escritorio cuando está colapsado */}
+      {!desktopPanelOpen && (
+        <button
+          type="button"
+          onClick={() => setDesktopPanelOpen(true)}
+          className="hidden lg:flex fixed top-4 left-4 z-20 h-12 px-4 rounded-xl bg-surface border border-line shadow-lg items-center gap-2.5 text-sm font-bold text-ink hover:bg-subtle"
+        >
+          <span className="w-7 h-7 rounded-lg bg-brand text-white flex items-center justify-center text-xs font-extrabold">
+            R
+          </span>
+          <span>{activeProvince.name}</span>
+          <ChevronRight className="w-4 h-4 text-muted" />
+        </button>
+      )}
+
+      {/* 5. CONTROLES FLOTANTES SUPERIOR DERECHA (ESCRITORIO) */}
+      <div className="hidden lg:flex fixed top-4 right-4 z-20 items-center gap-2">
+        <button
+          type="button"
+          onClick={handleLocateMe}
+          className="h-11 px-4 rounded-xl bg-surface border border-line shadow-md text-sm font-semibold text-ink hover:bg-subtle flex items-center gap-2"
+        >
+          <Crosshair className="w-4 h-4 text-brand" />
+          Mi GPS
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setThemeMode(themeMode === 'day' ? 'night' : 'day')}
+          className="h-11 w-11 rounded-xl bg-surface border border-line shadow-md flex items-center justify-center text-ink hover:bg-subtle"
+          aria-label="Cambiar tema día o noche"
+          title={themeMode === 'day' ? 'Modo noche' : 'Modo día'}
+        >
+          {themeMode === 'day' ? <Moon className="w-5 h-5" /> : <Sun className="w-5 h-5 text-amberway" />}
+        </button>
+
+        <button
+          type="button"
+          onClick={() => (isGuest ? setAuthModalOpen(true) : setProfileModalOpen(true))}
+          className="h-11 px-4 rounded-xl bg-surface border border-line shadow-md text-sm font-semibold text-ink hover:bg-subtle flex items-center gap-2"
+        >
+          <User className="w-4 h-4 text-brand" />
+          <span>{isGuest ? 'Ingresar' : profile?.full_name?.split(' ')[0] || 'Mi cuenta'}</span>
+        </button>
+      </div>
+
+      {/* 6. INDICADOR ACTIVO DE MODO MEDICIÓN (FLOTANTE) */}
+      {toolMode !== 'explore' && (
+        <div className="fixed bottom-24 lg:bottom-6 left-1/2 -translate-x-1/2 z-20">
+          <div className="px-4 py-2.5 rounded-xl bg-surface border-2 border-amberway shadow-xl flex items-center gap-3">
+            <span className="text-sm font-bold text-ink">
+              {toolMode === 'measure_distance' ? 'Midiendo distancia' : 'Midiendo área'}:{' '}
+              <span className="font-mono text-amberway">
+                {toolMode === 'measure_area' && measurePoints.length >= 3
+                  ? formatArea(measuredArea)
+                  : formatDistance(measuredDistance)}
+              </span>
+            </span>
+            <button
+              type="button"
+              onClick={() => setToolMode('explore')}
+              className="h-9 px-3 rounded-lg bg-ink text-white text-sm font-semibold"
+            >
+              Listo
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* 7. SHEET DESLIZABLE MÓVIL / TABLET (< 1024px) */}
+      {mobileSheetOpen && (
+        <div
+          className="lg:hidden fixed inset-0 z-30 bg-black/40 flex flex-col justify-end"
+          onClick={() => setMobileSheetOpen(false)}
+        >
+          <div
+            className="w-full h-[78dvh] bg-surface rounded-t-2xl border-t border-line shadow-2xl flex flex-col overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-3.5 border-b border-line flex items-center justify-between shrink-0">
+              <div className="text-base font-bold text-ink">
+                {activeProvince.name} · UBIGEO {activeProvince.ubigeo}
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setThemeMode(themeMode === 'day' ? 'night' : 'day')}
+                  className="w-10 h-10 rounded-xl border border-line flex items-center justify-center text-ink"
+                >
+                  {themeMode === 'day' ? <Moon className="w-4 h-4" /> : <Sun className="w-4 h-4 text-amberway" />}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMobileSheetOpen(false)}
+                  className="w-10 h-10 rounded-xl border border-line flex items-center justify-center text-muted"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+            </div>
+            <div className="flex-1 overflow-hidden p-4">{renderPanelContent()}</div>
+          </div>
+        </div>
+      )}
+
+      {/* 8. DOCK INFERIOR MÓVIL / TABLET (< 1024px) — BOTONES GRANDES Y LEGIBLES */}
+      <nav className="lg:hidden fixed bottom-0 inset-x-0 z-20 bg-surface border-t border-line px-2 pt-2 safe-area-bottom">
+        <div className="grid grid-cols-4 gap-1 max-w-lg mx-auto">
+          {(
+            [
+              { id: 'explore', label: 'Explorar', icon: Search },
+              { id: 'tools', label: 'Mapa', icon: Ruler },
+              { id: 'mobility', label: 'Movilidad', icon: Car },
+              { id: 'chronology', label: 'Mi Día', icon: Clock },
+            ] as const
+          ).map((item) => {
+            const Icon = item.icon;
+            const active = mobileSheetOpen && activeTab === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => {
+                  setActiveTab(item.id);
+                  setMobileSheetOpen(true);
+                }}
+                className={`h-14 rounded-xl flex flex-col items-center justify-center gap-1 transition-colors ${
+                  active ? 'bg-brand/10 text-brand font-bold' : 'text-muted hover:text-ink font-medium'
+                }`}
+              >
+                <Icon className="w-5 h-5" />
+                <span className="text-xs">{item.label}</span>
+              </button>
+            );
+          })}
+        </div>
+      </nav>
+
+      {/* 9. MODALES */}
+      <ProvinceSwitcherModal
+        isOpen={provinceModalOpen}
+        onClose={() => setProvinceModalOpen(false)}
+        activeProvince={activeProvince}
+        onSelectProvince={(prov: PeruProvince) => {
+          setActiveProvince(prov, { lat: prov.center[1], lng: prov.center[0] }, 'simulated');
+        }}
+      />
+
+      <AuthModal isOpen={authModalOpen} onClose={() => setAuthModalOpen(false)} />
+      <ProfileModal
+        isOpen={profileModalOpen}
+        onClose={() => setProfileModalOpen(false)}
+      />
+      <DriverCockpitModal
+        isOpen={driverCockpitOpen}
+        onClose={() => setDriverCockpitOpen(false)}
+        driverName={profile?.full_name || 'Conductor'}
+        vehiclePlate={vehicles.find((v) => v.owner_id === user?.id)?.plate}
+        vehicleModel={vehicles.find((v) => v.owner_id === user?.id)?.brand_model}
+        vehicleType={vehicles.find((v) => v.owner_id === user?.id)?.vehicle_type}
+        vehicleId={vehicles.find((v) => v.owner_id === user?.id)?.id}
+        hasRegisteredVehicle={Boolean(vehicles.find((v) => v.owner_id === user?.id))}
+        onOpenDesigner={() => {
+          setDriverCockpitOpen(false);
+          setVehicleDesignerOpen(true);
+        }}
+      />
+      <VehicleDesignerModal
+        isOpen={vehicleDesignerOpen}
+        onClose={() => setVehicleDesignerOpen(false)}
+      />
+      <GroupChatModal
+        isOpen={groupChatOpen}
+        onClose={() => setGroupChatOpen(false)}
+      />
+      <ActiveRidesModal
+        isOpen={activeRidesOpen}
+        onClose={() => setActiveRidesOpen(false)}
+      />
+    </div>
+  );
+}
