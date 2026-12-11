@@ -211,6 +211,8 @@ router.post('/register-direct', async (req: ProvinceRequest, res: Response): Pro
         ON CONFLICT (id) DO UPDATE SET
           full_name = EXCLUDED.full_name,
           phone = EXCLUDED.phone,
+          active_role = EXCLUDED.active_role,
+          base_role = EXCLUDED.base_role,
           updated_at = NOW();
         `,
         [userId, normalizedEmail, fullName.trim(), phone?.trim() || null, role]

@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { X, Send, Users, MessageSquare, CheckCheck, RefreshCw } from 'lucide-react';
+import { X, Send, Users, MessageSquare, CheckCheck, RefreshCw, User } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { useMapStore } from '../../store/useMapStore';
 import { supabase } from '../../lib/supabase';
@@ -18,6 +18,7 @@ interface ChatChannel {
   id: string;
   name: string;
   subtitle: string;
+  isDirect?: boolean;
 }
 
 interface ChatMessage {
@@ -42,6 +43,8 @@ export default function GroupChatModal({ isOpen, onClose, directTarget }: GroupC
   const { user } = useAuth();
   const activeProvince = useMapStore((s) => s.activeProvince);
 
+  const [inboxChannels, setInboxChannels] = useState<ChatChannel[]>([]);
+
   const channels: ChatChannel[] = useMemo(() => {
     const base: ChatChannel[] = [
       {
@@ -55,16 +58,26 @@ export default function GroupChatModal({ isOpen, onClose, directTarget }: GroupC
         subtitle: 'Pasajeros y conductores de confianza',
       },
     ];
+
+    const merged: ChatChannel[] = [];
     if (directTarget && user?.id && directTarget.userId !== user.id) {
       const pair = [user.id, directTarget.userId].sort().join('_');
-      base.unshift({
+      merged.push({
         id: `dm_${pair}`,
-        name: `Directo · ${directTarget.userName}`,
-        subtitle: 'Conversación privada 1 a 1',
+        name: directTarget.userName,
+        subtitle: 'Mensaje directo 1 a 1',
+        isDirect: true,
       });
     }
-    return base;
-  }, [activeProvince.ubigeo, activeProvince.name, directTarget, user?.id]);
+
+    for (const ic of inboxChannels) {
+      if (!merged.some((m) => m.id === ic.id)) {
+        merged.push(ic);
+      }
+    }
+
+    return [...merged, ...base];
+  }, [activeProvince.ubigeo, activeProvince.name, directTarget, inboxChannels, user?.id]);
 
   const [selectedChannelId, setSelectedChannelId] = useState(channels[0].id);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -73,34 +86,62 @@ export default function GroupChatModal({ isOpen, onClose, directTarget }: GroupC
   const [inputText, setInputText] = useState('');
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
+  // Cargar bandeja de conversaciones 1 a 1 del usuario
+  const loadInbox = useCallback(async () => {
+    const { data } = await supabase.auth.getSession();
+    const token = data.session?.access_token;
+    if (!token) return;
+    const res = await fetch(`${API_URL}/api/chat/inbox`, {
+      headers: { Authorization: `Bearer ${token}` },
+    }).catch(() => null);
+    if (res?.ok) {
+      const json = await res.json();
+      const list: ChatChannel[] = (json.conversations || []).map((c: any) => ({
+        id: c.channelKey,
+        name: c.peerName,
+        subtitle: c.lastMessage || 'Conversación privada',
+        isDirect: true,
+      }));
+      setInboxChannels(list);
+    }
+  }, []);
+
   useEffect(() => {
-    if (directTarget && channels[0]?.id.startsWith('dm_')) {
-      setSelectedChannelId(channels[0].id);
+    if (isOpen) loadInbox();
+  }, [isOpen, loadInbox]);
+
+  useEffect(() => {
+    if (directTarget && user?.id && directTarget.userId !== user.id) {
+      const pair = [user.id, directTarget.userId].sort().join('_');
+      setSelectedChannelId(`dm_${pair}`);
     } else if (!channels.some((c) => c.id === selectedChannelId)) {
       setSelectedChannelId(channels[0].id);
     }
-  }, [channels, directTarget, selectedChannelId]);
+  }, [channels, directTarget, selectedChannelId, user?.id]);
 
-  const loadHistory = useCallback(async (channelId: string) => {
-    setLoading(true);
-    try {
-      const { data } = await supabase.auth.getSession();
-      const token = data.session?.access_token;
-      if (!token) return;
-      const res = await fetch(`${API_URL}/api/chat/channel/${encodeURIComponent(channelId)}`, {
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'X-Province-Id': activeProvince.ubigeo,
-        },
-      });
-      if (res.ok) {
-        const json = await res.json();
-        setMessages(Array.isArray(json.messages) ? json.messages : []);
+  const loadHistory = useCallback(
+    async (channelId: string) => {
+      setLoading(true);
+      try {
+        const { data } = await supabase.auth.getSession();
+        const token = data.session?.access_token;
+        if (!token) return;
+        const res = await fetch(`${API_URL}/api/chat/channel/${encodeURIComponent(channelId)}`, {
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'X-Province-Id': activeProvince.ubigeo,
+          },
+        });
+        if (res.ok) {
+          const json = await res.json();
+          setMessages(Array.isArray(json.messages) ? json.messages : []);
+        }
+      } finally {
+        setLoading(false);
       }
-    } finally {
-      setLoading(false);
-    }
-  }, [activeProvince.ubigeo]);
+    },
+    [activeProvince.ubigeo]
+  );
 
   useEffect(() => {
     if (!isOpen) return;
@@ -109,9 +150,14 @@ export default function GroupChatModal({ isOpen, onClose, directTarget }: GroupC
     let active = true;
     let boundSock: any = null;
 
-    const onNewMsg = (incoming: any) => {
+    const onIncoming = (incoming: any) => {
       if (!active || !incoming?.message) return;
-      if (incoming.channel_key && incoming.channel_key !== selectedChannelId) return;
+      if (incoming.channel_key && incoming.channel_key !== selectedChannelId) {
+        if (String(incoming.channel_key).startsWith('dm_')) {
+          loadInbox();
+        }
+        return;
+      }
       setMessages((prev) => {
         if (prev.some((m) => m.id === incoming.id)) return prev;
         return [...prev, incoming as ChatMessage];
@@ -122,16 +168,18 @@ export default function GroupChatModal({ isOpen, onClose, directTarget }: GroupC
       if (!active) return;
       boundSock = sock;
       sock.emit('join_group', selectedChannelId);
-      sock.on('new_group_message', onNewMsg);
+      sock.on('new_group_message', onIncoming);
+      sock.on('direct_message_received', onIncoming);
     });
 
     return () => {
       active = false;
       if (boundSock) {
-        boundSock.off('new_group_message', onNewMsg);
+        boundSock.off('new_group_message', onIncoming);
+        boundSock.off('direct_message_received', onIncoming);
       }
     };
-  }, [isOpen, selectedChannelId, activeProvince.ubigeo, loadHistory]);
+  }, [isOpen, selectedChannelId, activeProvince.ubigeo, loadHistory, loadInbox]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -148,7 +196,7 @@ export default function GroupChatModal({ isOpen, onClose, directTarget }: GroupC
     const { data } = await supabase.auth.getSession();
     const token = data.session?.access_token;
     if (!token) {
-      toast.error('Sesión requerida', 'Inicia sesión para enviar mensajes en el canal.');
+      toast.error('Sesión requerida', 'Inicia sesión para enviar mensajes.');
       return;
     }
 
@@ -167,15 +215,16 @@ export default function GroupChatModal({ isOpen, onClose, directTarget }: GroupC
 
       const json = await res.json().catch(() => ({}));
       if (!res.ok) {
-        toast.error('No se pudo enviar el mensaje', json.error || 'Intenta nuevamente.');
+        toast.error('No se pudo enviar', json.error || 'Intenta nuevamente.');
         setInputText(clean);
       } else if (json.message) {
         setMessages((prev) =>
           prev.some((m) => m.id === json.message.id) ? prev : [...prev, json.message]
         );
+        if (activeChannel.isDirect) loadInbox();
       }
     } catch {
-      toast.error('Error de red', 'No se pudo conectar con el servidor de chat.');
+      toast.error('Error de red', 'No se pudo conectar con el servidor de mensajería.');
       setInputText(clean);
     } finally {
       setSending(false);
@@ -206,7 +255,10 @@ export default function GroupChatModal({ isOpen, onClose, directTarget }: GroupC
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
-              onClick={() => loadHistory(activeChannel.id)}
+              onClick={() => {
+                loadInbox();
+                loadHistory(activeChannel.id);
+              }}
               aria-label="Actualizar mensajes"
               className="w-10 h-10 rounded-xl border border-line flex items-center justify-center text-muted hover:text-ink hover:bg-subtle"
             >
@@ -223,7 +275,7 @@ export default function GroupChatModal({ isOpen, onClose, directTarget }: GroupC
           </div>
         </div>
 
-        {/* Selector de canales */}
+        {/* Bandeja de chats (Directos 1 a 1 + Canales provinciales) */}
         <div className="px-4 py-2.5 border-b border-line bg-subtle/40 flex items-center gap-2 overflow-x-auto no-scrollbar shrink-0">
           {channels.map((ch) => {
             const selected = ch.id === activeChannel.id;
@@ -238,22 +290,22 @@ export default function GroupChatModal({ isOpen, onClose, directTarget }: GroupC
                     : 'bg-surface text-ink border-line hover:bg-subtle'
                 }`}
               >
-                <Users className="w-4 h-4" />
+                {ch.isDirect ? <User className="w-4 h-4" /> : <Users className="w-4 h-4" />}
                 <span>{ch.name}</span>
               </button>
             );
           })}
         </div>
 
-        {/* Mensajes persistentes */}
+        {/* Historial */}
         <div className="flex-1 overflow-y-auto px-5 py-4 space-y-3 bg-canvas/50">
           {loading && messages.length === 0 ? (
             <div className="py-12 text-center text-sm text-muted">Cargando conversación…</div>
           ) : messages.length === 0 ? (
             <div className="py-12 text-center space-y-1">
-              <p className="text-base font-semibold text-ink">Aún no hay mensajes aquí</p>
+              <p className="text-base font-semibold text-ink">Sin mensajes todavía</p>
               <p className="text-sm text-muted">
-                Envía el primer aviso para coordinar en {activeProvince.name}.
+                Escribe un mensaje para iniciar la conversación en tiempo real.
               </p>
             </div>
           ) : (
@@ -315,7 +367,7 @@ export default function GroupChatModal({ isOpen, onClose, directTarget }: GroupC
           ))}
         </div>
 
-        {/* Input */}
+        {/* Barra de envío */}
         <form
           onSubmit={(e) => {
             e.preventDefault();
@@ -327,7 +379,7 @@ export default function GroupChatModal({ isOpen, onClose, directTarget }: GroupC
             type="text"
             value={inputText}
             onChange={(e) => setInputText(e.target.value)}
-            placeholder="Escribe un aviso o mensaje…"
+            placeholder="Escribe un mensaje…"
             className="flex-1 h-12 px-4 rounded-xl bg-subtle/60 border border-line text-base text-ink placeholder:text-muted focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand"
           />
           <button

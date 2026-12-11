@@ -63,6 +63,7 @@ import {
 } from '../../lib/geo/measure';
 import ProvinceSwitcherModal from './ProvinceSwitcherModal';
 import AdminEnterpriseModal from './AdminEnterpriseModal';
+import LiveCabinViewerModal from './LiveCabinViewerModal';
 import { toast } from '../../store/useToastStore';
 
 // Modales existentes de RutaLink integrados progresivamente
@@ -186,9 +187,11 @@ export default function MapWorkspaceShell() {
   const [activeRidesOpen, setActiveRidesOpen] = useState(false);
   const [adminEnterpriseOpen, setAdminEnterpriseOpen] = useState(false);
 
-  // Avatar en vivo seleccionado en el mapa + destinatario directo para chat 1 a 1
+  // Avatar en vivo seleccionado + chat directo + visor de asientos para pasajeros + no leídos
   const [selectedLiveUser, setSelectedLiveUser] = useState<LivePresenceItem | null>(null);
   const [directChatTarget, setDirectChatTarget] = useState<{ userId: string; userName: string } | null>(null);
+  const [viewedDriverCabin, setViewedDriverCabin] = useState<LivePresenceItem | null>(null);
+  const [unreadMessagesCount, setUnreadMessagesCount] = useState(0);
 
   // Pull-to-refresh táctil desde la franja superior en móviles
   const [pullStartY, setPullStartY] = useState<number | null>(null);
@@ -324,6 +327,15 @@ export default function MapWorkspaceShell() {
             toast.info('Aviso de conductor en tu provincia', data.note);
           }
         });
+
+        sock.on('direct_message_received', (msg: any) => {
+          if (msg?.sender_id === user?.id) return;
+          setUnreadMessagesCount((c) => c + 1);
+          toast.info(
+            `Mensaje de ${msg?.sender_name || 'Usuario'}`,
+            String(msg?.message || '').slice(0, 90)
+          );
+        });
       })
       .catch(() => null);
 
@@ -336,6 +348,7 @@ export default function MapWorkspaceShell() {
         currentSock.off('live_report_created');
         currentSock.off('cabin_seat_updated');
         currentSock.off('vehicle_status_changed');
+        currentSock.off('direct_message_received');
       }
     };
   }, [activeProvince.ubigeo, user?.id]);
@@ -1420,12 +1433,24 @@ export default function MapWorkspaceShell() {
 
               <button
                 type="button"
-                onClick={() => (isGuest ? setAuthModalOpen(true) : setGroupChatOpen(true))}
+                onClick={() => {
+                  if (isGuest) {
+                    setAuthModalOpen(true);
+                  } else {
+                    setUnreadMessagesCount(0);
+                    setGroupChatOpen(true);
+                  }
+                }}
                 className="w-full h-12 px-4 rounded-xl bg-surface hover:bg-subtle border border-line text-ink text-sm font-semibold flex items-center justify-between transition-colors"
               >
                 <span className="flex items-center gap-2.5">
                   <MessageSquare className="w-4 h-4 text-brand" />
-                  Chat comunitario y comités
+                  Chat comunitario y mensajes
+                  {unreadMessagesCount > 0 && (
+                    <span className="px-2 py-0.5 rounded-full bg-brand text-white text-xs font-bold">
+                      {unreadMessagesCount}
+                    </span>
+                  )}
                 </span>
                 <ChevronRight className="w-4 h-4" />
               </button>
@@ -1996,19 +2021,32 @@ export default function MapWorkspaceShell() {
                     Chat interno
                   </button>
                   {isDriverAvatar && (
-                    <button
-                      type="button"
-                      disabled={isFull}
-                      onClick={() => {
-                        setSelectedLiveUser(null);
-                        if (isGuest) setAuthModalOpen(true);
-                        else setActiveRidesOpen(true);
-                      }}
-                      className="h-11 px-3 rounded-xl bg-subtle hover:bg-canvas border border-line text-ink text-xs font-semibold flex items-center justify-center gap-1.5 disabled:opacity-50"
-                    >
-                      <Navigation className="w-4 h-4 text-amberway" />
-                      {isFull ? 'Unidad llena' : 'Pactar carrera'}
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setViewedDriverCabin(liveFresh);
+                          setSelectedLiveUser(null);
+                        }}
+                        className="h-11 px-3 rounded-xl bg-brand/10 hover:bg-brand/20 border border-brand/40 text-brand text-xs font-bold flex items-center justify-center gap-1.5 col-span-2"
+                      >
+                        <Car className="w-4 h-4" />
+                        Ver asientos en vivo
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isFull}
+                        onClick={() => {
+                          setSelectedLiveUser(null);
+                          if (isGuest) setAuthModalOpen(true);
+                          else setActiveRidesOpen(true);
+                        }}
+                        className="h-11 px-3 rounded-xl bg-subtle hover:bg-canvas border border-line text-ink text-xs font-semibold flex items-center justify-center gap-1.5 disabled:opacity-50"
+                      >
+                        <Navigation className="w-4 h-4 text-amberway" />
+                        {isFull ? 'Unidad llena' : 'Pactar carrera'}
+                      </button>
+                    </>
                   )}
                   <button
                     type="button"
@@ -2054,6 +2092,39 @@ export default function MapWorkspaceShell() {
         isOpen={adminEnterpriseOpen}
         onClose={() => setAdminEnterpriseOpen(false)}
       />
+      {viewedDriverCabin && (() => {
+        const matchedVeh = vehicles.find(
+          (v) => v.id === viewedDriverCabin.vehicleId || v.owner_id === viewedDriverCabin.userId
+        );
+        return (
+          <LiveCabinViewerModal
+            isOpen={true}
+            onClose={() => setViewedDriverCabin(null)}
+            driverName={viewedDriverCabin.userName}
+            plate={matchedVeh?.plate || viewedDriverCabin.plate || 'Sin placa'}
+            brandModel={matchedVeh?.brand_model || viewedDriverCabin.brandModel || 'Unidad activa'}
+            status={matchedVeh?.status || viewedDriverCabin.driverStatus || 'DISPONIBLE'}
+            statusNote={(matchedVeh as any)?.status_note || viewedDriverCabin.driverMessage}
+            vehicleType={matchedVeh?.vehicle_type || viewedDriverCabin.vehicleType}
+            presetId={(matchedVeh as any)?.preset_id}
+            bodyColor={(matchedVeh as any)?.body_color}
+            photoUrl={(matchedVeh as any)?.photo_url}
+            cargoStatus={matchedVeh?.cargo_status}
+            seats={Array.isArray(matchedVeh?.seat_layout) ? matchedVeh.seat_layout : []}
+            onStartChat={() => {
+              if (isGuest) {
+                setAuthModalOpen(true);
+              } else {
+                setDirectChatTarget({
+                  userId: viewedDriverCabin.userId,
+                  userName: viewedDriverCabin.userName,
+                });
+                setGroupChatOpen(true);
+              }
+            }}
+          />
+        );
+      })()}
       <ProfileModal
         isOpen={profileModalOpen}
         onClose={() => setProfileModalOpen(false)}
