@@ -19,9 +19,62 @@ interface PeruMapEngineProps {
   flyToTarget?: { lat: number; lng: number; zoom?: number; ts: number } | null;
 }
 
-// Estilos vectoriales Carto GL + Satélite / Híbrido Esri con atribución oficial + respaldo OSM
-const DAY_STYLE_URL = 'https://basemaps.cartocdn.com/gl/voyager-gl-style/style.json';
-const NIGHT_STYLE_URL = 'https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json';
+// Estilos cartográficos 100% gratuitos, sin API Key y sin marcas de agua.
+// Cada fuente define su maxzoom real para que MapLibre haga over-zoom suave y NUNCA muestre "Map data not yet available".
+const DAY_STYLE: maplibregl.StyleSpecification = {
+  version: 8,
+  sources: {
+    osm_day: {
+      type: 'raster',
+      tiles: ['https://tile.openstreetmap.org/{z}/{x}/{y}.png'],
+      tileSize: 256,
+      maxzoom: 19,
+      attribution: '© OpenStreetMap contributors',
+    },
+  },
+  layers: [
+    {
+      id: 'osm-day-layer',
+      type: 'raster',
+      source: 'osm_day',
+    },
+  ],
+};
+
+const NIGHT_STYLE: maplibregl.StyleSpecification = {
+  version: 8,
+  sources: {
+    esri_dark_base: {
+      type: 'raster',
+      tiles: [
+        'https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}',
+      ],
+      tileSize: 256,
+      maxzoom: 16,
+      attribution: '© Esri, HERE, Garmin, OpenStreetMap contributors',
+    },
+    esri_dark_ref: {
+      type: 'raster',
+      tiles: [
+        'https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Reference/MapServer/tile/{z}/{y}/{x}',
+      ],
+      tileSize: 256,
+      maxzoom: 16,
+    },
+  },
+  layers: [
+    {
+      id: 'esri-dark-base-layer',
+      type: 'raster',
+      source: 'esri_dark_base',
+    },
+    {
+      id: 'esri-dark-ref-layer',
+      type: 'raster',
+      source: 'esri_dark_ref',
+    },
+  ],
+};
 
 const SATELLITE_STYLE: maplibregl.StyleSpecification = {
   version: 8,
@@ -32,6 +85,7 @@ const SATELLITE_STYLE: maplibregl.StyleSpecification = {
         'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
       ],
       tileSize: 256,
+      maxzoom: 17,
       attribution: 'Tiles © Esri — Maxar, Earthstar Geographics',
     },
   },
@@ -40,8 +94,6 @@ const SATELLITE_STYLE: maplibregl.StyleSpecification = {
       id: 'esri-satellite-layer',
       type: 'raster',
       source: 'esri_sat',
-      minzoom: 0,
-      maxzoom: 19,
     },
   ],
 };
@@ -55,12 +107,24 @@ const HYBRID_STYLE: maplibregl.StyleSpecification = {
         'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
       ],
       tileSize: 256,
-      attribution: 'Tiles © Esri · Etiquetas © CARTO / OpenStreetMap',
+      maxzoom: 17,
+      attribution: 'Tiles © Esri — Maxar, Earthstar Geographics',
     },
-    carto_labels: {
+    esri_roads: {
       type: 'raster',
-      tiles: ['https://basemaps.cartocdn.com/rastertiles/voyager_only_labels/{z}/{x}/{y}@2x.png'],
+      tiles: [
+        'https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Transportation/MapServer/tile/{z}/{y}/{x}',
+      ],
       tileSize: 256,
+      maxzoom: 17,
+    },
+    esri_places: {
+      type: 'raster',
+      tiles: [
+        'https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}',
+      ],
+      tileSize: 256,
+      maxzoom: 17,
     },
   },
   layers: [
@@ -68,46 +132,26 @@ const HYBRID_STYLE: maplibregl.StyleSpecification = {
       id: 'esri-satellite-base',
       type: 'raster',
       source: 'esri_sat',
-      minzoom: 0,
-      maxzoom: 19,
     },
     {
-      id: 'carto-hybrid-labels',
+      id: 'esri-hybrid-roads',
       type: 'raster',
-      source: 'carto_labels',
-      minzoom: 0,
-      maxzoom: 19,
+      source: 'esri_roads',
+    },
+    {
+      id: 'esri-hybrid-places',
+      type: 'raster',
+      source: 'esri_places',
     },
   ],
 };
 
 function getMapStyleForMode(mode: 'day' | 'night' | 'satellite' | 'hybrid') {
-  if (mode === 'night') return NIGHT_STYLE_URL;
+  if (mode === 'night') return NIGHT_STYLE;
   if (mode === 'satellite') return SATELLITE_STYLE;
   if (mode === 'hybrid') return HYBRID_STYLE;
-  return DAY_STYLE_URL;
+  return DAY_STYLE;
 }
-
-const FALLBACK_OSM_STYLE: maplibregl.StyleSpecification = {
-  version: 8,
-  sources: {
-    osm: {
-      type: 'raster',
-      tiles: ['https://tile.openstreetmap.org/{z}/{x}/{y}.png'],
-      tileSize: 256,
-      attribution: '© OpenStreetMap contributors',
-    },
-  },
-  layers: [
-    {
-      id: 'osm-tiles',
-      type: 'raster',
-      source: 'osm',
-      minzoom: 0,
-      maxzoom: 19,
-    },
-  ],
-};
 
 let pmtilesProtocolRegistered = false;
 
@@ -157,6 +201,7 @@ export default function PeruMapEngine({
       style: getMapStyleForMode(themeMode),
       center: activeProvince.center,
       zoom: 13.5,
+      maxZoom: 19.5,
       pitch: 0,
       bearing: 0,
       maxBounds: [
@@ -178,14 +223,6 @@ export default function PeruMapEngine({
       new maplibregl.ScaleControl({ maxWidth: 120, unit: 'metric' }),
       'bottom-right'
     );
-
-    let fallbackApplied = false;
-    map.on('error', () => {
-      if (!fallbackApplied && !map.isStyleLoaded()) {
-        fallbackApplied = true;
-        map.setStyle(FALLBACK_OSM_STYLE);
-      }
-    });
 
     map.on('load', () => {
       setMapReady(true);
