@@ -8,14 +8,16 @@ import {
   ShieldAlert,
   Bell,
   LogOut,
-  CheckCircle2,
-  AlertCircle,
   Trash2,
+  Clock,
+  Lock,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { UserRole } from '../types';
 import { subscribeToWebPush, sendTestPush } from '../lib/pushClient';
 import { useMapStore } from '../store/useMapStore';
+import { toast } from '../store/useToastStore';
+import { supabase } from '../lib/supabase';
 
 interface ProfileModalProps {
   isOpen: boolean;
@@ -23,13 +25,7 @@ interface ProfileModalProps {
   onOpenPhotoUpload?: (title: string, category: 'PERFIL' | 'VEHICULO' | 'PARADERO' | 'LLEGADA') => void;
 }
 
-const ROLE_OPTIONS: Array<{ value: UserRole; label: string }> = [
-  { value: 'PASAJERO', label: 'Pasajero' },
-  { value: 'CONDUCTOR_AFILIADO', label: 'Conductor afiliado' },
-  { value: 'CONDUCTOR_INDEPENDIENTE', label: 'Conductor independiente' },
-  { value: 'ENCARGADO_PARADERO', label: 'Despachador de paradero' },
-  { value: 'ADMIN_EMPRESA', label: 'Administrador de grupo' },
-];
+const API_URL = process.env.NEXT_PUBLIC_API_URL || 'https://api.rutalink.app';
 
 export default function ProfileModal({ isOpen, onClose }: ProfileModalProps) {
   const { user, profile, updateProfile, logout, deleteAccount } = useAuth();
@@ -41,9 +37,20 @@ export default function ProfileModal({ isOpen, onClose }: ProfileModalProps) {
   const [emergencyName, setEmergencyName] = useState('');
   const [emergencyPhone, setEmergencyPhone] = useState('');
 
+  // Confirmación de seguridad para que un conductor pase a descanso (modo pasajero)
+  const [confirmDriverRest, setConfirmDriverRest] = useState(false);
+
+  // Estado TBAC de Encargado de Paradero (si el correo fue acreditado por un Admin)
+  const [tbac, setTbac] = useState<{
+    hasCredential: boolean;
+    inShiftNow: boolean;
+    groupName?: string;
+    shiftStart?: string;
+    shiftEnd?: string;
+  }>({ hasCredential: false, inShiftNow: false });
+
   const [pushStatus, setPushStatus] = useState<'default' | 'granted' | 'denied' | 'unsupported'>('default');
   const [saving, setSaving] = useState(false);
-  const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   const [showDeleteZone, setShowDeleteZone] = useState(false);
   const [deleteMethod, setDeleteMethod] = useState<'password' | 'otp'>('password');
@@ -51,29 +58,87 @@ export default function ProfileModal({ isOpen, onClose }: ProfileModalProps) {
   const [sendingDeleteOtp, setSendingDeleteOtp] = useState(false);
   const [deleting, setDeleting] = useState(false);
 
+  const baseRole: UserRole =
+    profile?.base_role || profile?.active_role || user?.user_metadata?.base_role || 'PASAJERO';
+
   useEffect(() => {
     if (!isOpen) return;
     setFullName(profile?.full_name || user?.user_metadata?.full_name || '');
     setPhone(profile?.phone || user?.user_metadata?.phone || '');
-    setActiveRole(profile?.active_role || user?.user_metadata?.active_role || 'PASAJERO');
+    setActiveRole(profile?.active_role || 'PASAJERO');
     setEmergencyName(profile?.emergency_contact_name || '');
     setEmergencyPhone(profile?.emergency_contact_phone || '');
-    setFeedback(null);
+    setConfirmDriverRest(false);
     setShowDeleteZone(false);
+    setDeleteCode('');
 
     if (typeof window !== 'undefined' && 'Notification' in window) {
       setPushStatus(Notification.permission);
     } else {
       setPushStatus('unsupported');
     }
+
+    // Consultar si este correo tiene credencial TBAC de Despachador activa
+    supabase.auth.getSession().then(async ({ data }) => {
+      const token = data.session?.access_token;
+      if (!token) return;
+      const res = await fetch(`${API_URL}/api/enterprise/tbac-status`, {
+        headers: { Authorization: `Bearer ${token}` },
+      }).catch(() => null);
+      if (res?.ok) {
+        const json = await res.json();
+        setTbac(json);
+      }
+    });
   }, [isOpen, profile, user]);
 
   if (!isOpen) return null;
 
+  // Roles permitidos estrictamente según el rol base y TBAC
+  const allowedRoleOptions: Array<{ value: UserRole; label: string; disabled?: boolean }> = [];
+  if (baseRole === 'PASAJERO') {
+    allowedRoleOptions.push({ value: 'PASAJERO', label: 'Pasajero estándar' });
+  } else if (baseRole === 'CONDUCTOR_AFILIADO' || baseRole === 'CONDUCTOR_INDEPENDIENTE') {
+    allowedRoleOptions.push({
+      value: baseRole,
+      label: baseRole === 'CONDUCTOR_AFILIADO' ? 'Conductor afiliado (En servicio)' : 'Conductor independiente (En servicio)',
+    });
+    allowedRoleOptions.push({ value: 'PASAJERO', label: 'Modo Pasajero (Descanso / Fuera de servicio)' });
+  } else if (baseRole === 'ADMIN_EMPRESA') {
+    allowedRoleOptions.push({ value: 'ADMIN_EMPRESA', label: 'Administrador de empresa' });
+    allowedRoleOptions.push({ value: 'CONDUCTOR_AFILIADO', label: 'Conductor afiliado' });
+    allowedRoleOptions.push({ value: 'PASAJERO', label: 'Modo Pasajero' });
+  } else {
+    allowedRoleOptions.push({ value: baseRole, label: baseRole.replace(/_/g, ' ') });
+    allowedRoleOptions.push({ value: 'PASAJERO', label: 'Modo Pasajero' });
+  }
+
+  if (tbac.hasCredential && !allowedRoleOptions.some((o) => o.value === 'ENCARGADO_PARADERO')) {
+    allowedRoleOptions.push({
+      value: 'ENCARGADO_PARADERO',
+      label: tbac.inShiftNow
+        ? `Despachador en turno (${tbac.shiftStart}–${tbac.shiftEnd})`
+        : `Despachador (Fuera de turno · ${tbac.shiftStart}–${tbac.shiftEnd})`,
+      disabled: !tbac.inShiftNow,
+    });
+  }
+
+  const isSwitchingDriverToPassenger =
+    (baseRole === 'CONDUCTOR_AFILIADO' || baseRole === 'CONDUCTOR_INDEPENDIENTE') &&
+    profile?.active_role !== 'PASAJERO' &&
+    activeRole === 'PASAJERO';
+
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSwitchingDriverToPassenger && !confirmDriverRest) {
+      toast.warning(
+        'Confirmación requerida',
+        'Marca la casilla confirmando que terminaste tu jornada de conductor para pasar a modo Pasajero.'
+      );
+      return;
+    }
+
     setSaving(true);
-    setFeedback(null);
     try {
       const res = await updateProfile({
         full_name: fullName.trim(),
@@ -83,9 +148,10 @@ export default function ProfileModal({ isOpen, onClose }: ProfileModalProps) {
         emergency_contact_phone: emergencyPhone.trim(),
       });
       if (res.error) {
-        setFeedback({ type: 'err', text: res.error });
+        toast.error('Cambio rechazado', res.error);
       } else {
-        setFeedback({ type: 'ok', text: 'Cambios guardados correctamente.' });
+        toast.success('Perfil actualizado', `Rol activo: ${activeRole.replace(/_/g, ' ')}.`);
+        setConfirmDriverRest(false);
       }
     } finally {
       setSaving(false);
@@ -93,22 +159,23 @@ export default function ProfileModal({ isOpen, onClose }: ProfileModalProps) {
   };
 
   const handleEnablePush = async () => {
-    setFeedback(null);
     const res = await subscribeToWebPush(activeProvince.ubigeo);
     if (typeof window !== 'undefined' && 'Notification' in window) {
       setPushStatus(Notification.permission);
     }
-    setFeedback({ type: res.ok ? 'ok' : 'err', text: res.message });
+    if (res.ok) toast.success('Push activado', res.message);
+    else toast.error('Push no activado', res.message);
   };
 
   const handleTestPush = async () => {
-    setFeedback(null);
     const res = await sendTestPush(activeProvince.ubigeo);
-    setFeedback({ type: res.ok ? 'ok' : 'err', text: res.message });
+    if (res.ok) toast.success('Prueba enviada', res.message);
+    else toast.error('Error en prueba Push', res.message);
   };
 
   const handleLogout = async () => {
     await logout();
+    toast.info('Sesión cerrada', 'Has salido de tu cuenta de forma segura.');
     onClose();
   };
 
@@ -116,19 +183,17 @@ export default function ProfileModal({ isOpen, onClose }: ProfileModalProps) {
     const email = user?.email || profile?.email;
     if (!email) return;
     setSendingDeleteOtp(true);
-    setFeedback(null);
     try {
-      const apiUrl = process.env.NEXT_PUBLIC_API_URL || 'https://api.rutalink.app';
-      const res = await fetch(`${apiUrl}/api/auth/otp/send`, {
+      const res = await fetch(`${API_URL}/api/auth/otp/send`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email, purpose: 'delete_account' }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        setFeedback({ type: 'err', text: data.error || 'No se pudo enviar el código.' });
+        toast.error('No se pudo enviar el código', data.error || 'Intenta nuevamente.');
       } else {
-        setFeedback({ type: 'ok', text: `Código de 6 dígitos enviado a ${email} desde no-reply@rutalink.app.` });
+        toast.success('Código enviado', `Revisa tu correo ${email}.`);
       }
     } finally {
       setSendingDeleteOtp(false);
@@ -137,12 +202,12 @@ export default function ProfileModal({ isOpen, onClose }: ProfileModalProps) {
 
   const handleDeleteAccount = async () => {
     setDeleting(true);
-    setFeedback(null);
     try {
       const res = await deleteAccount(deleteCode, phone);
       if (res.error) {
-        setFeedback({ type: 'err', text: res.error });
+        toast.error('Eliminación rechazada', res.error);
       } else {
+        toast.success('Cuenta eliminada', 'Todos tus datos fueron borrados permanentemente.');
         onClose();
       }
     } finally {
@@ -166,9 +231,7 @@ export default function ProfileModal({ isOpen, onClose }: ProfileModalProps) {
               {(fullName || 'U').slice(0, 1).toUpperCase()}
             </div>
             <div className="min-w-0">
-              <h2 className="text-lg font-bold text-ink truncate">
-                {fullName || 'Mi cuenta'}
-              </h2>
+              <h2 className="text-lg font-bold text-ink truncate">{fullName || 'Mi cuenta'}</h2>
               <p className="text-sm text-muted truncate">{user?.email || profile?.email}</p>
             </div>
           </div>
@@ -184,23 +247,6 @@ export default function ProfileModal({ isOpen, onClose }: ProfileModalProps) {
 
         {/* Contenido */}
         <form onSubmit={handleSave} className="flex-1 overflow-y-auto px-6 py-5 space-y-5">
-          {feedback && (
-            <div
-              className={`p-3.5 rounded-xl border text-sm flex items-start gap-2.5 ${
-                feedback.type === 'ok'
-                  ? 'bg-brand/10 border-brand/30 text-brand'
-                  : 'bg-red-50 dark:bg-red-950/40 border-red-200 dark:border-red-900 text-red-700 dark:text-red-300'
-              }`}
-            >
-              {feedback.type === 'ok' ? (
-                <CheckCircle2 className="w-5 h-5 shrink-0 mt-0.5" />
-              ) : (
-                <AlertCircle className="w-5 h-5 shrink-0 mt-0.5" />
-              )}
-              <span>{feedback.text}</span>
-            </div>
-          )}
-
           {/* Datos personales */}
           <div className="space-y-4">
             <h3 className="text-sm font-bold text-ink uppercase tracking-wide">Datos personales</h3>
@@ -231,19 +277,53 @@ export default function ProfileModal({ isOpen, onClose }: ProfileModalProps) {
               </div>
             </div>
 
-            <div className="space-y-1.5">
-              <label className="block text-sm font-semibold text-ink">Rol operativo activo</label>
-              <select
-                value={activeRole}
-                onChange={(e) => setActiveRole(e.target.value as UserRole)}
-                className="w-full h-12 px-4 rounded-xl bg-subtle/60 border border-line text-base text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand"
-              >
-                {ROLE_OPTIONS.map((opt) => (
-                  <option key={opt.value} value={opt.value}>
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
+            {/* Control estricto de rol según cuenta base y TBAC */}
+            <div className="space-y-2">
+              <label className="block text-sm font-semibold text-ink">Modo operativo</label>
+              {allowedRoleOptions.length === 1 ? (
+                <div className="h-12 px-4 rounded-xl bg-subtle border border-line flex items-center justify-between text-sm font-semibold text-ink">
+                  <span>{allowedRoleOptions[0].label}</span>
+                  <span className="inline-flex items-center gap-1 text-xs text-muted font-normal">
+                    <Lock className="w-3.5 h-3.5" />
+                    Rol fijo
+                  </span>
+                </div>
+              ) : (
+                <select
+                  value={activeRole}
+                  onChange={(e) => setActiveRole(e.target.value as UserRole)}
+                  className="w-full h-12 px-4 rounded-xl bg-subtle/60 border border-line text-base text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand"
+                >
+                  {allowedRoleOptions.map((opt) => (
+                    <option key={opt.value} value={opt.value} disabled={opt.disabled}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              )}
+
+              {tbac.hasCredential && (
+                <div className="p-3 rounded-xl bg-subtle/60 border border-line text-xs text-muted flex items-center gap-2">
+                  <Clock className="w-4 h-4 text-brand shrink-0" />
+                  <span>
+                    Turno Despachador ({tbac.groupName || 'Empresa'}): <strong>{tbac.shiftStart}–{tbac.shiftEnd}</strong> (Hora Perú).
+                  </span>
+                </div>
+              )}
+
+              {isSwitchingDriverToPassenger && (
+                <label className="p-3.5 rounded-xl bg-amberway/10 border border-amberway/40 flex items-start gap-3 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={confirmDriverRest}
+                    onChange={(e) => setConfirmDriverRest(e.target.checked)}
+                    className="w-5 h-5 mt-0.5 accent-[#D97706]"
+                  />
+                  <span className="text-xs text-ink leading-relaxed">
+                    <strong>Confirmación de descanso:</strong> Confirmo que terminé mi servicio de conductor por hoy y detengo mi disponibilidad para operar temporalmente como Pasajero.
+                  </span>
+                </label>
+              )}
             </div>
           </div>
 
@@ -254,7 +334,7 @@ export default function ProfileModal({ isOpen, onClose }: ProfileModalProps) {
               <div>
                 <div className="text-sm font-bold text-ink">Notificaciones Push</div>
                 <div className="text-[13px] text-muted mt-0.5">
-                  Alertas de unidades cercanas, acuerdos de carrera y avisos del grupo.
+                  Alertas instantáneas de viajes, asientos y reportes viales.
                 </div>
               </div>
             </div>
@@ -287,7 +367,7 @@ export default function ProfileModal({ isOpen, onClose }: ProfileModalProps) {
           <div className="space-y-3 pt-1">
             <h3 className="text-sm font-bold text-ink uppercase tracking-wide flex items-center gap-2">
               <ShieldAlert className="w-4 h-4 text-amberway" />
-              Contacto de emergencia
+              Contacto de emergencia (SOS)
             </h3>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <input
@@ -307,7 +387,7 @@ export default function ProfileModal({ isOpen, onClose }: ProfileModalProps) {
             </div>
           </div>
 
-          {/* Botones de acción */}
+          {/* Botones */}
           <div className="flex flex-col sm:flex-row gap-2.5 pt-2">
             <button
               type="submit"
@@ -326,7 +406,7 @@ export default function ProfileModal({ isOpen, onClose }: ProfileModalProps) {
             </button>
           </div>
 
-          {/* Zona de eliminación */}
+          {/* Eliminación definitiva */}
           <div className="pt-4 border-t border-line">
             {!showDeleteZone ? (
               <button

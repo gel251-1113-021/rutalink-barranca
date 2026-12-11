@@ -4,17 +4,31 @@ import React, { createContext, useContext, useEffect, useState } from 'react';
 import { supabase } from '../lib/supabase';
 import { UserProfile, UserRole } from '../types';
 
+interface RegisterExtra {
+  inviteCode?: string;
+  companyName?: string;
+  companyFareRange?: string;
+  ubigeo?: string;
+}
+
 interface AuthContextType {
   user: any | null;
   profile: UserProfile | null;
   isLoading: boolean;
   isGuest: boolean;
   login: (email: string, password: string) => Promise<{ error?: string }>;
-  register: (email: string, password: string, fullName: string, phone: string, role: UserRole) => Promise<{ error?: string }>;
+  register: (
+    email: string,
+    password: string,
+    fullName: string,
+    phone: string,
+    role: UserRole,
+    extra?: RegisterExtra
+  ) => Promise<{ error?: string }>;
   logout: () => Promise<void>;
   resetPassword: (email: string) => Promise<{ error?: string }>;
   updateProfile: (data: Partial<UserProfile>) => Promise<{ error?: string }>;
-  switchRole: (newRole: UserRole) => Promise<void>;
+  switchRole: (newRole: UserRole) => Promise<{ error?: string }>;
   deleteAccount: (passwordOrCode?: string, phone?: string) => Promise<{ error?: string }>;
 }
 
@@ -233,10 +247,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     password: string,
     fullName: string,
     phone: string,
-    role: UserRole
+    role: UserRole,
+    extra?: RegisterExtra
   ) => {
     try {
-      // 0. Limpiar cualquier sesión anterior del navegador para evitar mezcla de cuentas
       await supabase.auth.signOut().catch(() => null);
       if (typeof window !== 'undefined') {
         localStorage.removeItem('rutalink_user_session');
@@ -246,63 +260,35 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setProfile(null);
 
       const normalizedEmail = email.trim().toLowerCase();
-      const apiUrl = process.env.NEXT_PUBLIC_API_URL || 'https://rutalink-backend.onrender.com';
+      const apiUrl = process.env.NEXT_PUBLIC_API_URL || 'https://api.rutalink.app';
 
-      // 1. Intentar registro profesional directo vía backend (Resiliente, sin bloqueo por límites SMTP de Supabase)
-      let backendSuccess = false;
-      try {
-        const directRes = await fetch(`${apiUrl}/api/auth/register-direct`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            email: normalizedEmail,
-            password,
-            fullName,
-            phone,
-            role
-          })
-        });
-
-        if (directRes.ok) {
-          backendSuccess = true;
-        } else {
-          const d = await directRes.json().catch(() => ({}));
-          // Si el backend arrojó ENETUNREACH o fallo de red IPv6 en Render, continuar al SDK directo
-          if (d.error && (d.error.includes('ENETUNREACH') || d.error.includes('connect') || d.error.includes('network') || d.error.includes('fetch'))) {
-            console.warn('[Direct Register IPv6 network warning, switching to Supabase SDK]:', d.error);
-          } else if (d.error && !d.error.includes('interno') && !d.error.includes('Database error')) {
-            return { error: d.error };
-          }
-        }
-      } catch (beErr) {
-        console.warn('[Direct Register fetch warning, fallback to Supabase JS]:', beErr);
-      }
-
-      // 2. Si el backend no respondió, intentar Supabase Auth SDK como respaldo
-      if (!backendSuccess) {
-        const { data, error } = await supabase.auth.signUp({
+      const directRes = await fetch(`${apiUrl}/api/auth/register-direct`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(extra?.ubigeo ? { 'X-Province-Id': extra.ubigeo } : {}),
+        },
+        body: JSON.stringify({
           email: normalizedEmail,
           password,
-          options: {
-            data: {
-              full_name: fullName,
-              phone,
-              active_role: role
-            }
-          }
-        });
-        if (error) {
-          if (error.message.includes('confirmation email') || error.message.includes('rate limit')) {
-            return { error: 'Límite de envíos alcanzado en Supabase Auth. El servidor backend está procesando tu activación.' };
-          }
-          return { error: error.message };
-        }
+          fullName,
+          phone,
+          role,
+          inviteCode: extra?.inviteCode,
+          companyName: extra?.companyName,
+          companyFareRange: extra?.companyFareRange,
+          ubigeo: extra?.ubigeo,
+        }),
+      });
+
+      const directJson = await directRes.json().catch(() => ({}));
+      if (!directRes.ok) {
+        return { error: directJson.error || 'No se pudo completar el registro.' };
       }
 
-      // 3. Iniciar sesión automáticamente de inmediato con credenciales verificadas
       const loginRes = await supabase.auth.signInWithPassword({
         email: normalizedEmail,
-        password
+        password,
       });
 
       if (loginRes.error) {
@@ -310,39 +296,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
 
       if (loginRes.data.user) {
-        const freshProfile: UserProfile = {
-          id: loginRes.data.user.id,
-          email: normalizedEmail,
-          full_name: fullName,
-          phone,
-          active_role: role,
-          rating: 5.0,
-          account_status: 'ACTIVO',
-          created_at: new Date().toISOString()
-        } as UserProfile;
-
         setUser(loginRes.data.user);
-        setProfile(freshProfile);
-
-        if (typeof window !== 'undefined') {
-          localStorage.setItem('rutalink_user_session', JSON.stringify({
-            id: loginRes.data.user.id,
-            email: normalizedEmail,
-            full_name: fullName,
-            phone,
-            active_role: role
-          }));
-        }
-
-        // Sincronizar en base de datos en segundo plano
-        upsertAndFetchProfile(loginRes.data.user.id, fullName, phone, role, normalizedEmail).catch(() => null);
-
-        // Disparar correo de bienvenida automático oficial
-        fetch(`${apiUrl}/api/auth/welcome`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ email: normalizedEmail, fullName, role })
-        }).catch(() => null);
+        await fetchProfile(loginRes.data.user.id);
       }
 
       return {};
@@ -380,20 +335,35 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const updateProfile = async (data: Partial<UserProfile>) => {
     if (!user) return { error: 'No autenticado' };
     try {
-      const { error } = await supabase
-        .from('profiles')
-        .update({
+      const apiUrl = process.env.NEXT_PUBLIC_API_URL || 'https://api.rutalink.app';
+      const session = (await supabase.auth.getSession()).data.session;
+      if (!session?.access_token) return { error: 'Sesión expirada. Vuelve a iniciar sesión.' };
+
+      const res = await fetch(`${apiUrl}/api/auth/profile`, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${session.access_token}`,
+        },
+        body: JSON.stringify({
           full_name: data.full_name,
           phone: data.phone,
           active_role: data.active_role,
           emergency_contact_name: data.emergency_contact_name,
           emergency_contact_phone: data.emergency_contact_phone,
-          updated_at: new Date().toISOString()
-        })
-        .eq('id', user.id);
+        }),
+      });
 
-      if (error) return { error: error.message };
-      await fetchProfile(user.id);
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        return { error: json.error || 'No se pudo actualizar el perfil.' };
+      }
+
+      if (json.profile) {
+        setProfile(json.profile as UserProfile);
+      } else {
+        await fetchProfile(user.id);
+      }
       return {};
     } catch (err: any) {
       return { error: err.message || 'Error actualizando perfil' };
@@ -401,8 +371,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   };
 
   const switchRole = async (newRole: UserRole) => {
-    if (!profile) return;
-    await updateProfile({ active_role: newRole });
+    if (!profile) return { error: 'Perfil no cargado' };
+    return await updateProfile({ active_role: newRole });
   };
 
   const deleteAccount = async (passwordOrCode?: string) => {

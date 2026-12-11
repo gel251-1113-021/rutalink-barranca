@@ -2,6 +2,7 @@ import type { Metadata, Viewport } from 'next';
 import './globals.css';
 import { AuthProvider } from '../context/AuthContext';
 import { ErrorBoundary } from '../components/ErrorBoundary';
+import ToastContainer from '../components/V2/ToastContainer';
 
 export const metadata: Metadata = {
   title: 'RutaLink Perú — Mapas Provinciales y Movilidad en Tiempo Real',
@@ -36,7 +37,10 @@ export default function RootLayout({
       </head>
       <body className="font-sans bg-[#F7F7F5] dark:bg-[#0F1215] text-[#14171A] dark:text-[#F3F5F7] h-[100dvh] min-h-[100dvh] w-full overflow-hidden antialiased selection:bg-[#0D7A5F]/20">
         <AuthProvider>
-          <ErrorBoundary>{children}</ErrorBoundary>
+          <ErrorBoundary>
+            {children}
+            <ToastContainer />
+          </ErrorBoundary>
         </AuthProvider>
       </body>
     </html>

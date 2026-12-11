@@ -20,6 +20,7 @@ export interface UserProfile {
   phone?: string;
   avatar_url?: string;
   active_role: UserRole;
+  base_role?: UserRole;
   account_status: AccountStatus;
   rating: number;
   total_trips: number;

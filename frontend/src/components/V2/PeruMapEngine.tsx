@@ -19,6 +19,7 @@ interface PeruMapEngineProps {
   liveReports?: LiveRoadReport[];
   onSelectVehicle?: (vehicle: VehicleUnit) => void;
   onSelectStop?: (stop: StopPoint) => void;
+  onSelectLiveUser?: (liveUser: LivePresenceItem) => void;
   flyToTarget?: { lat: number; lng: number; zoom?: number; ts: number } | null;
 }
 
@@ -165,6 +166,7 @@ export default function PeruMapEngine({
   liveReports = [],
   onSelectVehicle,
   onSelectStop,
+  onSelectLiveUser,
   flyToTarget,
 }: PeruMapEngineProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -510,17 +512,22 @@ export default function PeruMapEngine({
       });
     }
 
-    // Usuarios transmitiendo GPS en tiempo real (Choferes y Pasajeros en vivo)
+    // Usuarios transmitiendo GPS en tiempo real (Avatares clicables con acciones rápidas)
     liveUsers.forEach((lu) => {
       if (!Number.isFinite(lu.lat) || !Number.isFinite(lu.lng)) return;
       const isDriver = lu.role === 'CONDUCTOR';
-      const el = document.createElement('div');
+      const el = document.createElement('button');
+      el.type = 'button';
       el.className = isDriver
-        ? 'px-2.5 py-1 rounded-full bg-[#0D7A5F] text-white border-2 border-white shadow-lg text-xs font-bold whitespace-nowrap ring-4 ring-[#0D7A5F]/25'
-        : 'px-2.5 py-1 rounded-full bg-[#D97706] text-white border-2 border-white shadow-lg text-xs font-bold whitespace-nowrap ring-4 ring-[#D97706]/25';
+        ? 'px-3 py-1.5 rounded-full bg-[#0D7A5F] text-white border-2 border-white shadow-lg text-xs font-bold whitespace-nowrap ring-4 ring-[#0D7A5F]/25 cursor-pointer hover:scale-105 transition-transform'
+        : 'px-3 py-1.5 rounded-full bg-[#D97706] text-white border-2 border-white shadow-lg text-xs font-bold whitespace-nowrap ring-4 ring-[#D97706]/25 cursor-pointer hover:scale-105 transition-transform';
       el.textContent = isDriver
-        ? `● ${lu.plate || lu.userName}`
-        : `Esperando · ${lu.userName.split(' ')[0]}`;
+        ? `● ${lu.plate || lu.userName.split(' ')[0]}`
+        : `● ${lu.userName.split(' ')[0]}`;
+      el.onclick = (ev) => {
+        ev.stopPropagation();
+        onSelectLiveUser?.(lu);
+      };
       const marker = new maplibregl.Marker({ element: el })
         .setLngLat([lu.lng, lu.lat])
         .addTo(map);
@@ -578,6 +585,7 @@ export default function PeruMapEngine({
     customLayers,
     onSelectStop,
     onSelectVehicle,
+    onSelectLiveUser,
   ]);
 
   return (

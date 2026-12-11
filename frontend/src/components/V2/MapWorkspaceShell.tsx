@@ -4,6 +4,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import dynamic from 'next/dynamic';
 import {
   AlertTriangle,
+  Building2,
   Car,
   Check,
   ChevronLeft,
@@ -19,12 +20,15 @@ import {
   Moon,
   Navigation,
   ParkingSquare,
+  Phone,
   Plus,
   Radio,
+  RefreshCw,
   Ruler,
   Search,
   Shapes,
   Share2,
+  ShieldAlert,
   Sun,
   Trash2,
   Undo2,
@@ -58,6 +62,8 @@ import {
   formatDistance,
 } from '../../lib/geo/measure';
 import ProvinceSwitcherModal from './ProvinceSwitcherModal';
+import AdminEnterpriseModal from './AdminEnterpriseModal';
+import { toast } from '../../store/useToastStore';
 
 // Modales existentes de RutaLink integrados progresivamente
 import AuthModal from '../AuthModal';
@@ -178,6 +184,14 @@ export default function MapWorkspaceShell() {
   const [vehicleDesignerOpen, setVehicleDesignerOpen] = useState(false);
   const [groupChatOpen, setGroupChatOpen] = useState(false);
   const [activeRidesOpen, setActiveRidesOpen] = useState(false);
+  const [adminEnterpriseOpen, setAdminEnterpriseOpen] = useState(false);
+
+  // Avatar en vivo seleccionado en el mapa (WhatsApp, chat interno, pactar, emergencia)
+  const [selectedLiveUser, setSelectedLiveUser] = useState<LivePresenceItem | null>(null);
+
+  // Pull-to-refresh táctil desde la franja superior en móviles
+  const [pullStartY, setPullStartY] = useState<number | null>(null);
+  const [pullOffset, setPullOffset] = useState(0);
 
   const hysteresisRef = useRef(new ProvinceHysteresisTracker(activeProvince.ubigeo, 2));
   const csvInputRef = useRef<HTMLInputElement | null>(null);
@@ -290,12 +304,14 @@ export default function MapWorkspaceShell() {
 
         sock.on('live_report_created', (rep: LiveRoadReport) => {
           setLiveReports((prev) => [rep, ...prev.filter((r) => r.id !== rep.id)]);
+          toast.warning('Nueva alerta vial en tu provincia', `${rep.category.replace('_', ' ')} reportado en vivo.`);
         });
 
         sock.on('cabin_seat_updated', (data: { vehicleId: string; seatLayout: any[] }) => {
           setVehicles((prev) =>
             prev.map((v) => (v.id === data.vehicleId ? { ...v, seat_layout: data.seatLayout } : v))
           );
+          toast.info('Asientos actualizados en vivo', 'Una unidad actualizó su disponibilidad.');
         });
       })
       .catch(() => null);
@@ -312,7 +328,12 @@ export default function MapWorkspaceShell() {
     };
   }, [activeProvince.ubigeo, user?.id]);
 
-  // Activar / Detener transmisión GPS en vivo (Conductor o Pasajero esperando)
+  const myOwnVehicle = useMemo(
+    () => vehicles.find((v) => v.owner_id === user?.id) || null,
+    [vehicles, user?.id]
+  );
+
+  // Activar / Detener transmisión GPS en vivo (Conductor requiere vehículo propio construido)
   const toggleLiveBroadcast = () => {
     if (isGuest) {
       setAuthModalOpen(true);
@@ -326,11 +347,19 @@ export default function MapWorkspaceShell() {
       }
       sock?.emit('user_stop_broadcast');
       setIsBroadcastingLive(false);
-      setStopFeedback('Transmisión GPS en vivo detenida.');
+      toast.info('Transmisión detenida', 'Dejaste de compartir tu ubicación en vivo.');
       return;
     }
 
-    const myVeh = vehicles.find((v) => v.owner_id === user?.id);
+    if (isDriverRole && !myOwnVehicle) {
+      toast.warning(
+        'Primero construye tu vehículo',
+        'Debes configurar tu propio gemelo digital antes de transmitir en vivo.'
+      );
+      setVehicleDesignerOpen(true);
+      return;
+    }
+
     const startWithCoords = (lat: number, lng: number) => {
       sock?.emit('user_start_broadcast', {
         userName: profile?.full_name || 'Usuario',
@@ -339,14 +368,15 @@ export default function MapWorkspaceShell() {
         lat,
         lng,
         driverStatus: 'DISPONIBLE',
-        plate: myVeh?.plate,
-        brandModel: myVeh?.brand_model,
+        plate: myOwnVehicle?.plate,
+        brandModel: myOwnVehicle?.brand_model,
       });
       setIsBroadcastingLive(true);
-      setStopFeedback(
+      toast.success(
+        isDriverRole ? 'Unidad en vivo' : 'Señal de espera activa',
         isDriverRole
-          ? `Transmitiendo tu unidad en vivo en ${activeProvince.name}.`
-          : `Señal "Estoy esperando aquí" activa en ${activeProvince.name} para conductores cercanos.`
+          ? `Tu unidad ${myOwnVehicle?.plate || ''} ya es visible en ${activeProvince.name}.`
+          : `Los conductores cercanos en ${activeProvince.name} ya ven tu punto de espera.`
       );
     };
 
@@ -365,9 +395,9 @@ export default function MapWorkspaceShell() {
             heading: heading ?? undefined,
             ubigeo: activeProvince.ubigeo,
           });
-          if (isDriverRole && myVeh?.id) {
+          if (isDriverRole && myOwnVehicle?.id) {
             sock?.emit('driver_gps_update', {
-              vehicleId: myVeh.id,
+              vehicleId: myOwnVehicle.id,
               lat: latitude,
               lng: longitude,
               heading: heading ?? undefined,
@@ -413,7 +443,12 @@ export default function MapWorkspaceShell() {
     });
     if (res.ok) {
       setShowReportPicker(false);
-      setStopFeedback(`Reporte vial (${category.replace('_', ' ')}) publicado en vivo en ${activeProvince.name}.`);
+      toast.success(
+        'Reporte publicado en vivo',
+        `${category.replace('_', ' ')} visible para todos en ${activeProvince.name}.`
+      );
+    } else {
+      toast.error('No se pudo publicar el reporte', 'Verifica tu conexión e intenta nuevamente.');
     }
   };
 
@@ -464,14 +499,17 @@ export default function MapWorkspaceShell() {
       });
       const json = await res.json().catch(() => ({}));
       if (!res.ok) {
-        setStopFeedback(json.error || 'No se pudo demarcar el paradero.');
+        toast.error('No se pudo demarcar el paradero', json.error || 'Verifica tus permisos.');
         return;
       }
 
       setNewStopName('');
       setNewStopRef('');
       setShowDemarcateForm(false);
-      setStopFeedback(`Paradero demarcado en ${activeProvince.name}. Ya es visible en el buscador y "Cerca de mí".`);
+      toast.success(
+        'Paradero demarcado',
+        `Ya es visible en el buscador y "Cerca de mí" en ${activeProvince.name}.`
+      );
       await loadProvincialMobility();
       setFlyToTarget({ lat: target.lat, lng: target.lng, zoom: 16, ts: Date.now() });
     } finally {
@@ -1375,7 +1413,17 @@ export default function MapWorkspaceShell() {
                 <>
                   <button
                     type="button"
-                    onClick={() => setDriverCockpitOpen(true)}
+                    onClick={() => {
+                      if (!myOwnVehicle) {
+                        toast.warning(
+                          'Sin vehículo configurado',
+                          'Primero construye tu gemelo digital para abrir tu cabina en vivo.'
+                        );
+                        setVehicleDesignerOpen(true);
+                        return;
+                      }
+                      setDriverCockpitOpen(true);
+                    }}
                     className="w-full h-12 px-4 rounded-xl bg-surface hover:bg-subtle border border-line text-ink text-sm font-semibold flex items-center justify-between transition-colors"
                   >
                     <span className="flex items-center gap-2.5">
@@ -1392,11 +1440,25 @@ export default function MapWorkspaceShell() {
                   >
                     <span className="flex items-center gap-2.5">
                       <Plus className="w-4 h-4 text-brand" />
-                      Configurar mi vehículo SVG
+                      {myOwnVehicle ? `Editar mi vehículo (${myOwnVehicle.plate})` : 'Construir mi vehículo digital'}
                     </span>
                     <ChevronRight className="w-4 h-4" />
                   </button>
                 </>
+              )}
+
+              {activeRole === 'ADMIN_EMPRESA' && (
+                <button
+                  type="button"
+                  onClick={() => setAdminEnterpriseOpen(true)}
+                  className="w-full h-12 px-4 rounded-xl bg-surface hover:bg-subtle border border-brand/40 text-ink text-sm font-semibold flex items-center justify-between transition-colors"
+                >
+                  <span className="flex items-center gap-2.5">
+                    <Building2 className="w-4 h-4 text-brand" />
+                    Empresa: Códigos y Despachadores TBAC
+                  </span>
+                  <ChevronRight className="w-4 h-4" />
+                </button>
               )}
             </div>
           </div>
@@ -1486,6 +1548,7 @@ export default function MapWorkspaceShell() {
           liveUsers={liveUsers}
           liveReports={liveReports}
           flyToTarget={flyToTarget}
+          onSelectLiveUser={(lu) => setSelectedLiveUser(lu)}
           onSelectStop={(stop) => {
             setSelectedPoint({
               lat: stop.latitude,
@@ -1530,8 +1593,32 @@ export default function MapWorkspaceShell() {
         </div>
       )}
 
-      {/* 3. BARRA SUPERIOR MÓVIL / TABLET (< 1024px) */}
-      <header className="lg:hidden fixed top-3 inset-x-3 z-20 flex items-center gap-2">
+      {/* 3. BARRA SUPERIOR MÓVIL / TABLET (< 1024px) CON GESTO PULL-TO-REFRESH */}
+      {pullOffset > 12 && (
+        <div
+          className="lg:hidden fixed top-16 left-1/2 -translate-x-1/2 z-40 px-4 py-2 rounded-full bg-surface border border-line shadow-lg flex items-center gap-2 text-xs font-semibold text-brand"
+        >
+          <RefreshCw className={`w-4 h-4 ${pullOffset > 60 ? 'animate-spin' : ''}`} />
+          <span>{pullOffset > 60 ? 'Suelta para recargar…' : 'Desliza hacia abajo para recargar'}</span>
+        </div>
+      )}
+
+      <header
+        onTouchStart={(e) => setPullStartY(e.touches[0].clientY)}
+        onTouchMove={(e) => {
+          if (pullStartY === null) return;
+          const delta = e.touches[0].clientY - pullStartY;
+          if (delta > 0) setPullOffset(Math.min(100, delta));
+        }}
+        onTouchEnd={() => {
+          if (pullOffset > 60) {
+            window.location.reload();
+          }
+          setPullStartY(null);
+          setPullOffset(0);
+        }}
+        className="lg:hidden fixed top-3 inset-x-3 z-20 flex items-center gap-2"
+      >
         <button
           type="button"
           onClick={() => setProvinceModalOpen(true)}
@@ -1754,6 +1841,93 @@ export default function MapWorkspaceShell() {
         </div>
       </nav>
 
+      {/* TARJETA INTERACTIVA AL TOCAR UN AVATAR EN VIVO EN EL MAPA */}
+      {selectedLiveUser && (
+        <div className="fixed bottom-24 lg:bottom-6 left-1/2 -translate-x-1/2 z-30 w-[calc(100%-2rem)] max-w-md">
+          <div className="p-4 rounded-2xl bg-surface border border-line shadow-2xl space-y-3">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <div className="flex items-center gap-2">
+                  <span
+                    className={`w-2.5 h-2.5 rounded-full ${
+                      selectedLiveUser.role === 'CONDUCTOR' ? 'bg-brand' : 'bg-amberway'
+                    }`}
+                  />
+                  <span className="text-base font-bold text-ink">{selectedLiveUser.userName}</span>
+                </div>
+                <div className="text-sm text-muted mt-0.5">
+                  {selectedLiveUser.role === 'CONDUCTOR'
+                    ? `${selectedLiveUser.brandModel || 'Unidad activa'} · Placa ${selectedLiveUser.plate || '—'}`
+                    : `Pasajero esperando en ${activeProvince.name}`}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSelectedLiveUser(null)}
+                className="w-9 h-9 rounded-lg border border-line flex items-center justify-center text-muted hover:text-ink"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  const pc = encodePlusCode(selectedLiveUser.lat, selectedLiveUser.lng);
+                  const text = `Hola ${selectedLiveUser.userName}, te escribo desde RutaLink Perú (${activeProvince.name}, Plus Code ${pc}).`;
+                  window.open(`https://wa.me/?text=${encodeURIComponent(text)}`, '_blank', 'noopener,noreferrer');
+                }}
+                className="h-11 px-3 rounded-xl bg-brand text-white text-xs font-semibold flex items-center justify-center gap-1.5"
+              >
+                <Phone className="w-4 h-4" />
+                WhatsApp
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedLiveUser(null);
+                  if (isGuest) setAuthModalOpen(true);
+                  else setGroupChatOpen(true);
+                }}
+                className="h-11 px-3 rounded-xl bg-subtle hover:bg-canvas border border-line text-ink text-xs font-semibold flex items-center justify-center gap-1.5"
+              >
+                <MessageSquare className="w-4 h-4 text-brand" />
+                Chat interno
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedLiveUser(null);
+                  if (isGuest) setAuthModalOpen(true);
+                  else setActiveRidesOpen(true);
+                }}
+                className="h-11 px-3 rounded-xl bg-subtle hover:bg-canvas border border-line text-ink text-xs font-semibold flex items-center justify-center gap-1.5"
+              >
+                <Navigation className="w-4 h-4 text-amberway" />
+                Pactar carrera
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const pc = encodePlusCode(selectedLiveUser.lat, selectedLiveUser.lng);
+                  const msg = `ALERTA SOS RutaLink · Ubicación: ${activeProvince.name} (${pc}) · Unidad/Usuario: ${selectedLiveUser.userName} ${selectedLiveUser.plate || ''}`;
+                  const sosPhone = profile?.emergency_contact_phone?.replace(/\D/g, '') || '';
+                  const url = sosPhone
+                    ? `https://wa.me/${sosPhone.startsWith('51') ? sosPhone : `51${sosPhone}`}?text=${encodeURIComponent(msg)}`
+                    : `https://wa.me/?text=${encodeURIComponent(msg)}`;
+                  window.open(url, '_blank', 'noopener,noreferrer');
+                }}
+                className="h-11 px-3 rounded-xl bg-red-600 text-white text-xs font-semibold flex items-center justify-center gap-1.5"
+              >
+                <ShieldAlert className="w-4 h-4" />
+                Emergencia
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* 9. MODALES */}
       <ProvinceSwitcherModal
         isOpen={provinceModalOpen}
@@ -1764,7 +1938,15 @@ export default function MapWorkspaceShell() {
         }}
       />
 
-      <AuthModal isOpen={authModalOpen} onClose={() => setAuthModalOpen(false)} />
+      <AuthModal
+        isOpen={authModalOpen}
+        onClose={() => setAuthModalOpen(false)}
+        onDriverRegistered={() => setVehicleDesignerOpen(true)}
+      />
+      <AdminEnterpriseModal
+        isOpen={adminEnterpriseOpen}
+        onClose={() => setAdminEnterpriseOpen(false)}
+      />
       <ProfileModal
         isOpen={profileModalOpen}
         onClose={() => setProfileModalOpen(false)}
@@ -1795,6 +1977,7 @@ export default function MapWorkspaceShell() {
       <VehicleDesignerModal
         isOpen={vehicleDesignerOpen}
         onClose={() => setVehicleDesignerOpen(false)}
+        onSaved={() => loadProvincialMobility()}
       />
       <GroupChatModal
         isOpen={groupChatOpen}

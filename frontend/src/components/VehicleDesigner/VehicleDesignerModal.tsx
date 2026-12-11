@@ -1,14 +1,16 @@
 'use client';
 
-import React, { useMemo, useState } from 'react';
-import { X, Car, CheckCircle2, AlertCircle, Package } from 'lucide-react';
+import React, { useMemo, useRef, useState } from 'react';
+import { X, Car, Package, Search, Camera, Palette } from 'lucide-react';
 import RealisticVehicleSVG from '../Branding/RealisticVehicleSVG';
 import { useAuth } from '../../context/AuthContext';
 import { supabase } from '../../lib/supabase';
 import { useMapStore } from '../../store/useMapStore';
+import { toast } from '../../store/useToastStore';
 import {
   VEHICLE_MODELS_CATALOG,
   VehicleModelPreset,
+  VehicleSeatDef,
 } from '../../lib/vehicles/catalog';
 
 interface VehicleDesignerModalProps {
@@ -18,13 +20,23 @@ interface VehicleDesignerModalProps {
 }
 
 const FILTER_TABS = [
-  { id: 'ALL', label: 'Todos (12)' },
-  { id: 'MOTOTAXI', label: 'Mototaxi' },
+  { id: 'ALL', label: 'Todos (18)' },
+  { id: 'MOTOTAXI', label: 'Motos' },
   { id: 'SEDAN', label: 'Autos' },
   { id: 'SUV', label: 'SUV / 4x4' },
   { id: 'MINIVAN', label: 'Miniván' },
   { id: 'BUS', label: 'Combi / Bus' },
 ] as const;
+
+const BODY_COLORS = [
+  { hex: '#FFFFFF', label: 'Blanco' },
+  { hex: '#94A3B8', label: 'Plata' },
+  { hex: '#1E293B', label: 'Negro' },
+  { hex: '#0D7A5F', label: 'Verde' },
+  { hex: '#1D4ED8', label: 'Azul' },
+  { hex: '#DC2626', label: 'Rojo' },
+  { hex: '#D97706', label: 'Ámbar' },
+];
 
 export default function VehicleDesignerModal({
   isOpen,
@@ -35,63 +47,104 @@ export default function VehicleDesignerModal({
   const activeProvince = useMapStore((s) => s.activeProvince);
 
   const [filter, setFilter] = useState<string>('ALL');
+  const [modelSearch, setModelSearch] = useState('');
   const [selectedPreset, setSelectedPreset] = useState<VehicleModelPreset>(
-    VEHICLE_MODELS_CATALOG[2] // Sedán Colectivo por defecto
+    VEHICLE_MODELS_CATALOG[2]
+  );
+  const [seats, setSeats] = useState<VehicleSeatDef[]>(() =>
+    VEHICLE_MODELS_CATALOG[2].buildSeats()
   );
   const [plate, setPlate] = useState('');
   const [brandModel, setBrandModel] = useState(VEHICLE_MODELS_CATALOG[2].exampleModel);
+  const [bodyColor, setBodyColor] = useState('#0D7A5F');
   const [roofRack, setRoofRack] = useState(false);
   const [maxCargoKg, setMaxCargoKg] = useState(VEHICLE_MODELS_CATALOG[2].maxCargoKg);
-
+  const [photoDataUrl, setPhotoDataUrl] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
-  const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  const photoInputRef = useRef<HTMLInputElement | null>(null);
 
   const filteredModels = useMemo(() => {
-    if (filter === 'ALL') return VEHICLE_MODELS_CATALOG;
-    if (filter === 'SEDAN') {
-      return VEHICLE_MODELS_CATALOG.filter(
-        (m) => m.category === 'SEDAN' || m.category === 'STATION_WAGON'
-      );
-    }
-    if (filter === 'BUS') {
-      return VEHICLE_MODELS_CATALOG.filter(
-        (m) => m.category === 'COMBI' || m.category === 'BUS'
-      );
-    }
-    return VEHICLE_MODELS_CATALOG.filter((m) => m.category === filter);
-  }, [filter]);
+    const q = modelSearch.trim().toLowerCase();
+    return VEHICLE_MODELS_CATALOG.filter((m) => {
+      const catMatch =
+        filter === 'ALL' ||
+        (filter === 'SEDAN' && (m.category === 'SEDAN' || m.category === 'STATION_WAGON')) ||
+        (filter === 'BUS' && (m.category === 'COMBI' || m.category === 'BUS')) ||
+        m.category === filter;
+      if (!catMatch) return false;
+      if (!q) return true;
+      return `${m.label} ${m.exampleModel} ${m.useCase}`.toLowerCase().includes(q);
+    });
+  }, [filter, modelSearch]);
 
   if (!isOpen) return null;
 
   const handleSelectPreset = (preset: VehicleModelPreset) => {
     setSelectedPreset(preset);
+    setSeats(preset.buildSeats());
     setBrandModel(preset.exampleModel);
     setMaxCargoKg(preset.maxCargoKg);
     setRoofRack(preset.defaultRoofRack);
   };
 
+  const handleToggleSeat = (seatId: string) => {
+    setSeats((prev) =>
+      prev.map((s) => {
+        if (s.id !== seatId || s.type === 'driver') return s;
+        return { ...s, status: s.status === 'free' ? 'occupied' : 'free' };
+      })
+    );
+  };
+
+  const handlePhotoUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const img = new Image();
+      img.onload = () => {
+        const canvas = document.createElement('canvas');
+        const maxW = 640;
+        const scale = Math.min(1, maxW / img.width);
+        canvas.width = Math.round(img.width * scale);
+        canvas.height = Math.round(img.height * scale);
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+          setPhotoDataUrl(canvas.toDataURL('image/jpeg', 0.72));
+          toast.success('Foto cargada', 'Se guardará junto a tu gemelo digital.');
+        }
+      };
+      img.src = String(reader.result || '');
+    };
+    reader.readAsDataURL(file);
+    e.target.value = '';
+  };
+
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    setFeedback(null);
     if (!plate.trim()) {
-      setFeedback({ type: 'err', text: 'Ingresa la placa oficial de tu vehículo (ej. B1A-789).' });
+      toast.error('Falta la placa', 'Ingresa la placa oficial de tu unidad (ej. B1A-789).');
       return;
     }
     if (!user?.id) {
-      setFeedback({ type: 'err', text: 'Debes iniciar sesión para registrar tu vehículo.' });
+      toast.error('Sesión requerida', 'Inicia sesión para guardar tu vehículo digital.');
       return;
     }
 
     setSaving(true);
     try {
-      const seatLayout = selectedPreset.buildSeats();
       const payload = {
         owner_id: user.id,
         plate: plate.trim().toUpperCase(),
         brand_model: brandModel.trim() || selectedPreset.exampleModel,
         vehicle_type: selectedPreset.dbType,
-        seat_layout: seatLayout,
-        capacity: selectedPreset.passengers,
+        preset_id: selectedPreset.id,
+        body_color: bodyColor,
+        photo_url: photoDataUrl,
+        seat_layout: seats,
+        capacity: seats.filter((s) => s.type === 'passenger').length,
         roof_rack: roofRack,
         max_cargo_kg: maxCargoKg,
         ubigeo_prov: activeProvince.ubigeo,
@@ -103,16 +156,17 @@ export default function VehicleDesignerModal({
         .upsert(payload, { onConflict: 'plate' });
 
       if (error) {
-        setFeedback({ type: 'err', text: error.message });
+        toast.error('No se pudo guardar el vehículo', error.message);
       } else {
-        setFeedback({
-          type: 'ok',
-          text: `Unidad ${payload.plate} (${selectedPreset.label}) registrada en ${activeProvince.name}.`,
-        });
+        toast.success(
+          `Vehículo ${payload.plate} activado`,
+          `Gemelo digital registrado en ${activeProvince.name}.`
+        );
         onSaved?.();
+        onClose();
       }
     } catch (err: any) {
-      setFeedback({ type: 'err', text: err?.message || 'No se pudo guardar el vehículo.' });
+      toast.error('Error al guardar', err?.message || 'Intenta nuevamente.');
     } finally {
       setSaving(false);
     }
@@ -134,9 +188,9 @@ export default function VehicleDesignerModal({
               <Car className="w-5 h-5" />
             </div>
             <div>
-              <h2 className="text-lg font-bold text-ink">Catálogo de Vehículos Digitales</h2>
+              <h2 className="text-lg font-bold text-ink">Construye tu Gemelo Digital</h2>
               <p className="text-sm text-muted">
-                12 modelos reales del parque automotor peruano con cabina interactiva
+                18 modelos peruanos configurables, modelo propio, color y foto real
               </p>
             </div>
           </div>
@@ -151,44 +205,40 @@ export default function VehicleDesignerModal({
         </div>
 
         {/* Contenido */}
-        <form onSubmit={handleSave} className="flex-1 overflow-y-auto px-6 py-5 space-y-6">
-          {feedback && (
-            <div
-              className={`p-3.5 rounded-xl border text-sm flex items-start gap-2.5 ${
-                feedback.type === 'ok'
-                  ? 'bg-brand/10 border-brand/30 text-brand'
-                  : 'bg-red-50 dark:bg-red-950/40 border-red-200 dark:border-red-900 text-red-700 dark:text-red-300'
-              }`}
-            >
-              {feedback.type === 'ok' ? (
-                <CheckCircle2 className="w-5 h-5 shrink-0 mt-0.5" />
-              ) : (
-                <AlertCircle className="w-5 h-5 shrink-0 mt-0.5" />
-              )}
-              <span>{feedback.text}</span>
+        <form onSubmit={handleSave} className="flex-1 overflow-y-auto px-6 py-5 space-y-5">
+          {/* Buscador + Filtros */}
+          <div className="space-y-3">
+            <div className="relative">
+              <Search className="w-5 h-5 text-muted absolute left-3.5 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={modelSearch}
+                onChange={(e) => setModelSearch(e.target.value)}
+                placeholder="Buscar modelo (Toyota Yaris, Probox, Sprinter, Torito, Bus…)"
+                className="w-full h-11 pl-11 pr-4 rounded-xl bg-subtle/60 border border-line text-sm text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand"
+              />
             </div>
-          )}
 
-          {/* Filtros de categoría */}
-          <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-1">
-            {FILTER_TABS.map((t) => (
-              <button
-                key={t.id}
-                type="button"
-                onClick={() => setFilter(t.id)}
-                className={`h-10 px-4 rounded-xl border text-sm font-semibold whitespace-nowrap transition-colors ${
-                  filter === t.id
-                    ? 'bg-brand text-white border-brand'
-                    : 'bg-subtle text-ink border-line hover:bg-canvas'
-                }`}
-              >
-                {t.label}
-              </button>
-            ))}
+            <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-1">
+              {FILTER_TABS.map((t) => (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => setFilter(t.id)}
+                  className={`h-9 px-3.5 rounded-xl border text-xs font-semibold whitespace-nowrap transition-colors ${
+                    filter === t.id
+                      ? 'bg-brand text-white border-brand'
+                      : 'bg-subtle text-ink border-line hover:bg-canvas'
+                  }`}
+                >
+                  {t.label}
+                </button>
+              ))}
+            </div>
           </div>
 
-          {/* Grid de 12 modelos */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+          {/* Grid de 18 modelos */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 max-h-56 overflow-y-auto pr-1">
             {filteredModels.map((preset) => {
               const active = selectedPreset.id === preset.id;
               return (
@@ -196,15 +246,15 @@ export default function VehicleDesignerModal({
                   key={preset.id}
                   type="button"
                   onClick={() => handleSelectPreset(preset)}
-                  className={`text-left p-3.5 rounded-xl border transition-colors ${
+                  className={`text-left p-3 rounded-xl border transition-colors ${
                     active
                       ? 'bg-brand/10 border-brand text-ink'
                       : 'bg-surface border-line hover:bg-subtle'
                   }`}
                 >
                   <div className="text-sm font-bold text-ink">{preset.label}</div>
-                  <div className="text-xs text-muted mt-1">{preset.useCase}</div>
-                  <div className="mt-2 flex items-center gap-2 font-mono text-xs text-brand font-semibold">
+                  <div className="text-xs text-muted mt-0.5 line-clamp-1">{preset.exampleModel}</div>
+                  <div className="mt-1.5 flex items-center gap-2 font-mono text-xs text-brand font-semibold">
                     <span>{preset.passengers} asientos</span>
                     <span>·</span>
                     <span>{preset.maxCargoKg} kg</span>
@@ -214,21 +264,70 @@ export default function VehicleDesignerModal({
             })}
           </div>
 
-          {/* Vista previa SVG + datos de la unidad */}
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-5 items-center pt-2 border-t border-line">
-            <div className="p-5 rounded-2xl bg-subtle/50 border border-line flex flex-col items-center justify-center">
-              <div className="w-full max-w-[210px]">
+          {/* Gemelo Digital Interactivo + Formulario a la medida */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-5 items-start pt-3 border-t border-line">
+            <div className="p-4 rounded-2xl bg-subtle/50 border border-line space-y-4">
+              <div className="w-full max-w-[210px] mx-auto">
                 <RealisticVehicleSVG
                   category={selectedPreset.category}
-                  plate={plate || 'B1A-789'}
-                  seats={selectedPreset.buildSeats().slice(0, 15)}
+                  plate={plate || 'TU-PLACA'}
+                  bodyColor={bodyColor}
+                  interactive={true}
+                  seats={seats.slice(0, 15)}
+                  onToggleSeat={handleToggleSeat}
                 />
               </div>
-              <div className="mt-3 text-sm font-bold text-ink text-center">
-                {selectedPreset.label}
+              <p className="text-xs text-muted text-center">
+                Toca los asientos en el gemelo digital para marcar disponibilidad inicial.
+              </p>
+
+              {/* Selector de color de carrocería */}
+              <div className="space-y-1.5">
+                <div className="text-xs font-semibold text-ink flex items-center gap-1.5">
+                  <Palette className="w-3.5 h-3.5 text-brand" />
+                  Color de carrocería
+                </div>
+                <div className="flex items-center gap-2 flex-wrap">
+                  {BODY_COLORS.map((c) => (
+                    <button
+                      key={c.hex}
+                      type="button"
+                      title={c.label}
+                      onClick={() => setBodyColor(c.hex)}
+                      className={`w-8 h-8 rounded-full border-2 transition-transform ${
+                        bodyColor === c.hex ? 'border-brand scale-110 ring-2 ring-brand/30' : 'border-line'
+                      }`}
+                      style={{ backgroundColor: c.hex }}
+                    />
+                  ))}
+                </div>
               </div>
-              <div className="text-xs text-muted mt-0.5 text-center">
-                {selectedPreset.passengers} pasajeros · Máx. {maxCargoKg} kg de carga
+
+              {/* Foto real del vehículo */}
+              <div className="space-y-2">
+                <input
+                  ref={photoInputRef}
+                  type="file"
+                  accept="image/*"
+                  capture="environment"
+                  onChange={handlePhotoUpload}
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  onClick={() => photoInputRef.current?.click()}
+                  className="w-full h-11 rounded-xl bg-surface hover:bg-canvas border border-dashed border-line text-sm font-semibold text-ink flex items-center justify-center gap-2"
+                >
+                  <Camera className="w-4 h-4 text-brand" />
+                  {photoDataUrl ? 'Cambiar foto real del vehículo' : 'Subir o tomar foto real'}
+                </button>
+                {photoDataUrl && (
+                  <img
+                    src={photoDataUrl}
+                    alt="Foto de tu vehículo"
+                    className="w-full h-32 object-cover rounded-xl border border-line"
+                  />
+                )}
               </div>
             </div>
 
@@ -246,13 +345,15 @@ export default function VehicleDesignerModal({
               </div>
 
               <div className="space-y-1.5">
-                <label className="block text-sm font-semibold text-ink">Marca y modelo exacto</label>
+                <label className="block text-sm font-semibold text-ink">
+                  Marca y modelo (elige o escribe el tuyo)
+                </label>
                 <input
                   type="text"
                   required
                   value={brandModel}
                   onChange={(e) => setBrandModel(e.target.value)}
-                  placeholder="Ej. Toyota Yaris 2024"
+                  placeholder="Ej. Toyota Yaris 2024 o modelo propio"
                   className="w-full h-12 px-4 rounded-xl bg-subtle/60 border border-line text-base text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand"
                 />
               </div>
@@ -281,16 +382,16 @@ export default function VehicleDesignerModal({
                   className="w-5 h-5 accent-[#0D7A5F]"
                 />
               </label>
+
+              <button
+                type="submit"
+                disabled={saving}
+                className="w-full h-12 rounded-xl bg-brand hover:bg-brand-hover text-white text-base font-semibold transition-colors disabled:opacity-60"
+              >
+                {saving ? 'Guardando gemelo digital…' : 'Guardar y activar mi vehículo'}
+              </button>
             </div>
           </div>
-
-          <button
-            type="submit"
-            disabled={saving}
-            className="w-full h-12 rounded-xl bg-brand hover:bg-brand-hover text-white text-base font-semibold transition-colors disabled:opacity-60"
-          >
-            {saving ? 'Guardando unidad…' : 'Guardar y activar mi vehículo'}
-          </button>
         </form>
       </div>
     </div>

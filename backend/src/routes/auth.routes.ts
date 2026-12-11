@@ -1,7 +1,9 @@
 import { Router, Response, Request } from 'express';
 import crypto from 'crypto';
+import { createClient } from '@supabase/supabase-js';
 import { z } from 'zod';
 import { AuthenticatedRequest, requireAuth } from '../middleware/auth.js';
+import { ProvinceRequest } from '../middleware/province.js';
 import { supabaseAdmin } from '../config/supabase.js';
 import { dbPool } from '../config/db.js';
 import { EmailService } from '../services/email.service.js';
@@ -18,7 +20,22 @@ interface OtpEntry {
 const otpStore = new Map<string, OtpEntry>();
 const rateLimitStore = new Map<string, number>();
 
-// POST /api/auth/otp/send — Genera OTP criptográfico (6 dígitos) y lo envía por Resend SIN exponerlo en la respuesta HTTP
+/** Verifica si una credencial TBAC de despachador está dentro de su turno en hora de Perú (America/Lima) */
+function isWithinPeruShift(shiftStart: string, shiftEnd: string, daysOfWeek: number[]): boolean {
+  const nowPeru = new Date(
+    new Date().toLocaleString('en-US', { timeZone: 'America/Lima' })
+  );
+  // JS getDay(): 0=Dom..6=Sab -> 1=Lun..7=Dom
+  const isoDay = nowPeru.getDay() === 0 ? 7 : nowPeru.getDay();
+  if (Array.isArray(daysOfWeek) && daysOfWeek.length > 0 && !daysOfWeek.includes(isoDay)) {
+    return false;
+  }
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const currentTime = `${pad(nowPeru.getHours())}:${pad(nowPeru.getMinutes())}:00`;
+  return currentTime >= shiftStart && currentTime <= shiftEnd;
+}
+
+// POST /api/auth/otp/send
 router.post('/otp/send', async (req: Request, res: Response): Promise<void> => {
   try {
     const { email, purpose = 'verify' } = req.body || {};
@@ -92,26 +109,78 @@ router.post('/otp/verify', (req: Request, res: Response): void => {
   res.json({ success: true, verified: true });
 });
 
-// POST /api/auth/register-direct — Registro seguro mediante Supabase Admin API (NUNCA sobrescribe cuentas existentes)
-router.post('/register-direct', async (req: Request, res: Response): Promise<void> => {
+// POST /api/auth/register-direct — Registro profesional con reglas estrictas por rol
+router.post('/register-direct', async (req: ProvinceRequest, res: Response): Promise<void> => {
   const schema = z.object({
     email: z.string().email(),
     password: z.string().min(6),
     fullName: z.string().min(2).max(120),
     phone: z.string().max(30).optional(),
-    role: z.string().default('PASAJERO'),
+    role: z
+      .enum(['PASAJERO', 'CONDUCTOR_AFILIADO', 'CONDUCTOR_INDEPENDIENTE', 'ADMIN_EMPRESA'])
+      .default('PASAJERO'),
+    inviteCode: z.string().max(40).optional(),
+    companyName: z.string().max(120).optional(),
+    companyFareRange: z.string().max(60).optional(),
+    ubigeo: z.string().regex(/^\d{4}$/).optional(),
   });
 
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) {
-    res.status(400).json({ error: 'Datos de registro incompletos o inválidos.' });
+    res.status(400).json({ error: 'Datos de registro incompletos o rol no permitido en registro público.' });
     return;
   }
 
   const normalizedEmail = parsed.data.email.trim().toLowerCase();
-  const { password, fullName, phone, role } = parsed.data;
+  const { password, fullName, phone, role, inviteCode, companyName, companyFareRange } = parsed.data;
+  const ubigeo = parsed.data.ubigeo || req.provinceUbigeo || '1502';
 
   try {
+    // 1. Validar pasarela de seguridad para CONDUCTOR_AFILIADO (requiere código emitido por Admin de empresa)
+    let matchedInvitation: { id: string; group_id: string } | null = null;
+    if (role === 'CONDUCTOR_AFILIADO') {
+      const cleanCode = (inviteCode || '').trim().toUpperCase();
+      if (!cleanCode) {
+        res.status(400).json({
+          error: 'Para registrarte como Conductor Afiliado necesitas un Código de Invitación emitido por el Administrador de tu empresa o comité.',
+        });
+        return;
+      }
+
+      const invRes = await dbPool.query(
+        `
+        SELECT id, group_id, max_uses, uses_count, expires_at
+        FROM public.group_invitations
+        WHERE UPPER(code) = $1 AND is_active = TRUE
+        LIMIT 1;
+        `,
+        [cleanCode]
+      );
+      const inv = invRes.rows[0];
+      if (!inv) {
+        res.status(400).json({ error: 'El código de invitación de empresa no existe o fue revocado.' });
+        return;
+      }
+      if (new Date(inv.expires_at).getTime() < Date.now()) {
+        res.status(400).json({ error: 'El código de invitación ha expirado. Solicita uno nuevo a tu administrador.' });
+        return;
+      }
+      if (inv.uses_count >= inv.max_uses) {
+        res.status(400).json({ error: 'Este código de invitación ya alcanzó su límite de usos.' });
+        return;
+      }
+      matchedInvitation = { id: inv.id, group_id: inv.group_id };
+    }
+
+    // 2. Validar pasarela robusta para ADMIN_EMPRESA
+    if (role === 'ADMIN_EMPRESA' && (!companyName || companyName.trim().length < 3)) {
+      res.status(400).json({
+        error: 'Para crear una cuenta de Administrador debes indicar el nombre oficial de tu empresa o comité de transporte.',
+      });
+      return;
+    }
+
+    // 3. Crear usuario real en Supabase Auth
     const { data, error } = await supabaseAdmin.auth.admin.createUser({
       email: normalizedEmail,
       password,
@@ -120,6 +189,7 @@ router.post('/register-direct', async (req: Request, res: Response): Promise<voi
         full_name: fullName.trim(),
         phone: phone?.trim() || '',
         active_role: role,
+        base_role: role,
       },
     });
 
@@ -132,30 +202,76 @@ router.post('/register-direct', async (req: Request, res: Response): Promise<voi
       return;
     }
 
-    if (data.user) {
+    const userId = data.user?.id;
+    if (userId) {
       await dbPool.query(
         `
-        INSERT INTO public.profiles (id, email, full_name, phone, active_role, account_status)
-        VALUES ($1, $2, $3, $4, $5::user_role, 'ACTIVO')
+        INSERT INTO public.profiles (id, email, full_name, phone, active_role, base_role, account_status)
+        VALUES ($1, $2, $3, $4, $5::user_role, $5::user_role, 'ACTIVO')
         ON CONFLICT (id) DO UPDATE SET
           full_name = EXCLUDED.full_name,
           phone = EXCLUDED.phone,
           updated_at = NOW();
         `,
-        [data.user.id, normalizedEmail, fullName.trim(), phone?.trim() || null, role]
+        [userId, normalizedEmail, fullName.trim(), phone?.trim() || null, role]
+      );
+
+      // Si es CONDUCTOR_AFILIADO, vincularlo al grupo empresarial y consumir 1 uso del código
+      if (matchedInvitation) {
+        await dbPool.query(
+          `UPDATE public.group_invitations SET uses_count = uses_count + 1 WHERE id = $1;`,
+          [matchedInvitation.id]
+        );
+        await dbPool.query(
+          `
+          INSERT INTO public.group_members (group_id, user_id, role_in_group, status)
+          VALUES ($1, $2, 'CONDUCTOR_AFILIADO'::user_role, 'ACTIVO')
+          ON CONFLICT (group_id, user_id) DO NOTHING;
+          `,
+          [matchedInvitation.group_id, userId]
+        );
+      }
+
+      // Si es ADMIN_EMPRESA, crear su empresa/comité automáticamente en la provincia activa
+      if (role === 'ADMIN_EMPRESA' && companyName) {
+        const grpRes = await dbPool.query(
+          `
+          INSERT INTO public.groups (name, type, contact_phone, fare_range, ubigeo_prov, created_by, is_active)
+          VALUES ($1, 'EMPRESARIAL', $2, $3, $4, $5, TRUE)
+          RETURNING id;
+          `,
+          [companyName.trim(), phone?.trim() || null, companyFareRange?.trim() || 'S/ 2.00 - S/ 5.00', ubigeo, userId]
+        );
+        const groupId = grpRes.rows[0]?.id;
+        if (groupId) {
+          await dbPool.query(
+            `
+            INSERT INTO public.group_members (group_id, user_id, role_in_group, status)
+            VALUES ($1, $2, 'ADMIN_EMPRESA'::user_role, 'ACTIVO')
+            ON CONFLICT (group_id, user_id) DO NOTHING;
+            `,
+            [groupId, userId]
+          );
+        }
+      }
+
+      // Si su correo ya tenía una credencial TBAC de despachador asignada por un Admin, vincularla automáticamente
+      await dbPool.query(
+        `UPDATE public.dispatcher_credentials SET assigned_user_id = $1 WHERE lower(assigned_email) = $2;`,
+        [userId, normalizedEmail]
       ).catch(() => null);
 
       EmailService.sendWelcomeEmail(normalizedEmail, fullName.trim(), role).catch(() => null);
     }
 
-    res.status(201).json({ success: true, userId: data.user?.id });
+    res.status(201).json({ success: true, userId });
   } catch (err) {
     console.error('[Register Direct Error]:', err);
     res.status(500).json({ error: 'No se pudo completar el registro.' });
   }
 });
 
-// POST /api/auth/welcome — Envío de bienvenida (solo autenticado)
+// POST /api/auth/welcome
 router.post('/welcome', requireAuth, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
   const email = req.user?.email || '';
   const fullName = typeof req.body?.fullName === 'string' ? req.body.fullName : 'Usuario';
@@ -187,9 +303,9 @@ router.get('/profile', requireAuth, async (req: AuthenticatedRequest, res: Respo
   }
 });
 
-// PUT /api/auth/profile
+// PUT /api/auth/profile — Aplica reglas estrictas de cambio de rol (base_role + TBAC)
 router.put('/profile', requireAuth, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
-  if (!req.user?.id) {
+  if (!req.user?.id || !req.user?.email) {
     res.status(401).json({ error: 'No autorizado' });
     return;
   }
@@ -209,6 +325,62 @@ router.put('/profile', requireAuth, async (req: AuthenticatedRequest, res: Respo
   }
 
   try {
+    const currentRes = await dbPool.query(
+      'SELECT active_role, COALESCE(base_role, active_role) AS base_role FROM public.profiles WHERE id = $1 LIMIT 1;',
+      [req.user.id]
+    );
+    const current = currentRes.rows[0];
+    const baseRole: string = current?.base_role || 'PASAJERO';
+    const requestedRole = parsed.data.active_role;
+
+    if (requestedRole && requestedRole !== current?.active_role) {
+      let allowed = false;
+
+      if (requestedRole === 'PASAJERO') {
+        // Cualquier rol puede pasar temporalmente a Pasajero (en descanso/fuera de turno)
+        allowed = true;
+      } else if (requestedRole === baseRole) {
+        // Siempre puede volver a su propio rol base
+        allowed = true;
+      } else if (baseRole === 'ADMIN_EMPRESA' && requestedRole === 'CONDUCTOR_AFILIADO') {
+        // Un Administrador puede operar como Admin, Conductor o Pasajero
+        allowed = true;
+      } else if (requestedRole === 'ENCARGADO_PARADERO') {
+        // Solo si tiene credencial TBAC emitida por un Admin Y está dentro de su horario de turno
+        const credRes = await dbPool.query(
+          `
+          SELECT shift_start, shift_end, days_of_week
+          FROM public.dispatcher_credentials
+          WHERE (assigned_user_id = $1 OR lower(assigned_email) = lower($2))
+            AND is_active = TRUE
+          LIMIT 1;
+          `,
+          [req.user.id, req.user.email]
+        );
+        const cred = credRes.rows[0];
+        if (!cred) {
+          res.status(403).json({
+            error: 'No tienes una credencial de Encargado de Paradero asignada por un Administrador.',
+          });
+          return;
+        }
+        if (!isWithinPeruShift(cred.shift_start, cred.shift_end, cred.days_of_week)) {
+          res.status(403).json({
+            error: `Fuera de turno horario. Tu turno de despachador es de ${cred.shift_start.slice(0, 5)} a ${cred.shift_end.slice(0, 5)} (hora Perú). Fuera de turno operas como Pasajero.`,
+          });
+          return;
+        }
+        allowed = true;
+      }
+
+      if (!allowed) {
+        res.status(403).json({
+          error: 'Tu cuenta estándar no tiene permisos para cambiar a ese rol.',
+        });
+        return;
+      }
+    }
+
     const { full_name, phone, active_role, emergency_contact_name, emergency_contact_phone } = parsed.data;
     const result = await dbPool.query(
       `
@@ -231,7 +403,7 @@ router.put('/profile', requireAuth, async (req: AuthenticatedRequest, res: Respo
   }
 });
 
-// DELETE /api/auth/account — Eliminación real y auditada (acepta contraseña actual O código OTP)
+// DELETE /api/auth/account — Eliminación real verificada (Contraseña con cliente efímero ANON o OTP)
 router.delete('/account', requireAuth, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
   if (!req.user?.id || !req.user?.email) {
     res.status(401).json({ error: 'No autorizado' });
@@ -244,9 +416,14 @@ router.delete('/account', requireAuth, async (req: AuthenticatedRequest, res: Re
 
   let verified = false;
 
-  // Método 1: Verificación por contraseña actual (funciona siempre, incluso antes de verificar dominio SMTP)
+  // Método 1: Verificación por contraseña actual usando cliente efímero ANON (no muta supabaseAdmin)
   if (password.length >= 6) {
-    const { data, error } = await supabaseAdmin.auth.signInWithPassword({
+    const ephemeralClient = createClient(
+      process.env.SUPABASE_URL || '',
+      process.env.SUPABASE_ANON_KEY || '',
+      { auth: { persistSession: false, autoRefreshToken: false } }
+    );
+    const { data, error } = await ephemeralClient.auth.signInWithPassword({
       email: cleanEmail,
       password,
     });
@@ -257,7 +434,7 @@ router.delete('/account', requireAuth, async (req: AuthenticatedRequest, res: Re
       return;
     }
   } else if (code.length === 6) {
-    // Método 2: Verificación por código OTP enviado al correo
+    // Método 2: Verificación por código OTP enviado a su correo
     const entry = otpStore.get(cleanEmail);
     if (!entry || entry.code !== code || Date.now() > entry.expiresAt) {
       res.status(400).json({ error: 'Código de verificación inválido o expirado.' });
@@ -273,8 +450,8 @@ router.delete('/account', requireAuth, async (req: AuthenticatedRequest, res: Re
   }
 
   try {
-    // Limpiar suscripciones push y perfil antes de eliminar usuario en auth.users
     await dbPool.query('DELETE FROM public.push_subscriptions WHERE user_id = $1;', [req.user.id]).catch(() => null);
+    await dbPool.query('DELETE FROM public.vehicles WHERE owner_id = $1;', [req.user.id]).catch(() => null);
     await dbPool.query('DELETE FROM public.profiles WHERE id = $1;', [req.user.id]).catch(() => null);
 
     const { error } = await supabaseAdmin.auth.admin.deleteUser(req.user.id);

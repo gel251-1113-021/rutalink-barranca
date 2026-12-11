@@ -11,33 +11,52 @@ import {
   EyeOff,
   ArrowRight,
   ArrowLeft,
-  CheckCircle2,
-  AlertCircle,
   KeyRound,
   ShieldCheck,
+  Building2,
+  Ticket,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import { useMapStore } from '../store/useMapStore';
+import { toast } from '../store/useToastStore';
 import { UserRole } from '../types';
 
 interface AuthModalProps {
   isOpen: boolean;
   onClose: () => void;
+  onDriverRegistered?: () => void;
 }
 
 type AuthTab = 'login' | 'register' | 'recovery';
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL || 'https://api.rutalink.app';
 
-const ROLE_OPTIONS: Array<{ value: UserRole; label: string; desc: string }> = [
-  { value: 'PASAJERO', label: 'Pasajero', desc: 'Explora rutas, paraderos cercanos y viaja seguro' },
-  { value: 'CONDUCTOR_AFILIADO', label: 'Conductor afiliado', desc: 'Comité o empresa de transporte formal' },
-  { value: 'CONDUCTOR_INDEPENDIENTE', label: 'Conductor independiente', desc: 'Carreras pactadas 1 a 1 con PIN seguro' },
-  { value: 'ENCARGADO_PARADERO', label: 'Despachador de paradero', desc: 'Control de cola, salidas y paraderos' },
-  { value: 'ADMIN_EMPRESA', label: 'Administrador de empresa / comité', desc: 'Demarca paraderos oficiales y gestiona flota' },
+const PUBLIC_ROLES: Array<{ value: UserRole; label: string; desc: string }> = [
+  {
+    value: 'PASAJERO',
+    label: 'Pasajero estándar',
+    desc: 'Explora rutas, paraderos cercanos y viaja seguro (rol fijo de pasajero)',
+  },
+  {
+    value: 'CONDUCTOR_INDEPENDIENTE',
+    label: 'Conductor independiente',
+    desc: 'Construye tu vehículo digital propio y pacta carreras con PIN seguro',
+  },
+  {
+    value: 'CONDUCTOR_AFILIADO',
+    label: 'Conductor afiliado a empresa / comité',
+    desc: 'Requiere código de invitación emitido por tu Administrador + vehículo propio',
+  },
+  {
+    value: 'ADMIN_EMPRESA',
+    label: 'Administrador de empresa / comité',
+    desc: 'Crea tu empresa, demarca paraderos, emite códigos y gestiona despachadores TBAC',
+  },
 ];
 
-export default function AuthModal({ isOpen, onClose }: AuthModalProps) {
+export default function AuthModal({ isOpen, onClose, onDriverRegistered }: AuthModalProps) {
   const { login, register, resetPassword } = useAuth();
+  const activeProvince = useMapStore((s) => s.activeProvince);
 
   const [tab, setTab] = useState<AuthTab>('login');
   const [email, setEmail] = useState('');
@@ -45,16 +64,15 @@ export default function AuthModal({ isOpen, onClose }: AuthModalProps) {
   const [fullName, setFullName] = useState('');
   const [phone, setPhone] = useState('');
   const [role, setRole] = useState<UserRole>('PASAJERO');
+  const [inviteCode, setInviteCode] = useState('');
+  const [companyName, setCompanyName] = useState('');
+  const [companyFareRange, setCompanyFareRange] = useState('S/ 2.00 - S/ 5.00');
   const [showPassword, setShowPassword] = useState(false);
 
-  // Flujo profesional de verificación OTP en 2 pasos
   const [registerStep, setRegisterStep] = useState<'form' | 'otp'>('form');
   const [otpCode, setOtpCode] = useState('');
   const [resendCooldown, setResendCooldown] = useState(0);
-
   const [loading, setLoading] = useState(false);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
   useEffect(() => {
     if (resendCooldown <= 0) return;
@@ -64,20 +82,15 @@ export default function AuthModal({ isOpen, onClose }: AuthModalProps) {
 
   if (!isOpen) return null;
 
-  const resetMessages = () => {
-    setErrorMsg(null);
-    setSuccessMsg(null);
-  };
-
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
-    resetMessages();
     setLoading(true);
     try {
       const res = await login(email.trim(), password);
       if (res.error) {
-        setErrorMsg(res.error);
+        toast.error('No se pudo iniciar sesión', res.error);
       } else {
+        toast.success('Bienvenido de vuelta', 'Sesión iniciada correctamente.');
         onClose();
       }
     } finally {
@@ -96,26 +109,34 @@ export default function AuthModal({ isOpen, onClose }: AuthModalProps) {
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      setErrorMsg(data.error || 'No se pudo enviar el código de verificación.');
+      toast.error('No se pudo enviar el código', data.error || 'Intenta nuevamente.');
       if (data.cooldownRemaining) setResendCooldown(data.cooldownRemaining);
       return false;
     }
     setResendCooldown(60);
-    setSuccessMsg(`Enviamos un código de 6 dígitos desde no-reply@rutalink.app a ${email.trim().toLowerCase()}.`);
+    toast.success('Código enviado', `Revisa tu bandeja en ${email.trim().toLowerCase()}.`);
     return true;
   };
 
   const handleStartRegister = async (e: React.FormEvent) => {
     e.preventDefault();
-    resetMessages();
     if (fullName.trim().length < 2) {
-      setErrorMsg('Ingresa tu nombre completo.');
+      toast.error('Nombre incompleto', 'Ingresa tu nombre y apellido.');
       return;
     }
     if (password.length < 6) {
-      setErrorMsg('La contraseña debe tener al menos 6 caracteres.');
+      toast.error('Contraseña corta', 'Debe tener al menos 6 caracteres.');
       return;
     }
+    if (role === 'CONDUCTOR_AFILIADO' && !inviteCode.trim()) {
+      toast.error('Código requerido', 'Ingresa el código de invitación de tu empresa o comité.');
+      return;
+    }
+    if (role === 'ADMIN_EMPRESA' && companyName.trim().length < 3) {
+      toast.error('Falta nombre de empresa', 'Ingresa el nombre oficial de tu empresa o comité.');
+      return;
+    }
+
     setLoading(true);
     try {
       const sent = await sendVerificationOtp();
@@ -124,7 +145,7 @@ export default function AuthModal({ isOpen, onClose }: AuthModalProps) {
         setOtpCode('');
       }
     } catch {
-      setErrorMsg('No se pudo conectar con el servidor de verificación.');
+      toast.error('Error de conexión', 'No se pudo contactar al servidor de verificación.');
     } finally {
       setLoading(false);
     }
@@ -132,9 +153,8 @@ export default function AuthModal({ isOpen, onClose }: AuthModalProps) {
 
   const handleConfirmRegisterOtp = async (e: React.FormEvent) => {
     e.preventDefault();
-    resetMessages();
     if (!/^\d{6}$/.test(otpCode.trim())) {
-      setErrorMsg('Ingresa el código numérico de 6 dígitos enviado a tu correo.');
+      toast.error('Código inválido', 'Ingresa los 6 dígitos enviados a tu correo.');
       return;
     }
     setLoading(true);
@@ -149,16 +169,32 @@ export default function AuthModal({ isOpen, onClose }: AuthModalProps) {
       });
       const verifyJson = await verifyRes.json().catch(() => ({}));
       if (!verifyRes.ok) {
-        setErrorMsg(verifyJson.error || 'Código incorrecto o expirado.');
+        toast.error('Verificación rechazada', verifyJson.error || 'Código incorrecto o expirado.');
         return;
       }
 
-      const regRes = await register(email.trim(), password, fullName.trim(), phone.trim(), role);
+      const regRes = await register(email.trim(), password, fullName.trim(), phone.trim(), role, {
+        inviteCode: inviteCode.trim() || undefined,
+        companyName: companyName.trim() || undefined,
+        companyFareRange: companyFareRange.trim() || undefined,
+        ubigeo: activeProvince.ubigeo,
+      });
+
       if (regRes.error) {
-        setErrorMsg(regRes.error);
+        toast.error('No se pudo crear la cuenta', regRes.error);
       } else {
+        const isDriver = role === 'CONDUCTOR_AFILIADO' || role === 'CONDUCTOR_INDEPENDIENTE';
+        toast.success(
+          '¡Cuenta creada con éxito!',
+          isDriver
+            ? 'Ahora construye tu gemelo digital de vehículo para empezar a operar.'
+            : 'Ya puedes usar todas las funciones de tu cuenta.'
+        );
         setRegisterStep('form');
         onClose();
+        if (isDriver) {
+          onDriverRegistered?.();
+        }
       }
     } finally {
       setLoading(false);
@@ -167,18 +203,17 @@ export default function AuthModal({ isOpen, onClose }: AuthModalProps) {
 
   const handleRecovery = async (e: React.FormEvent) => {
     e.preventDefault();
-    resetMessages();
     if (!email.trim()) {
-      setErrorMsg('Ingresa el correo asociado a tu cuenta.');
+      toast.error('Falta tu correo', 'Ingresa el correo registrado.');
       return;
     }
     setLoading(true);
     try {
       const res = await resetPassword(email.trim());
       if (res.error) {
-        setErrorMsg(res.error);
+        toast.error('Error al recuperar', res.error);
       } else {
-        setSuccessMsg('Enviamos un enlace seguro de restablecimiento a tu correo.');
+        toast.success('Enlace enviado', 'Revisa tu correo para restablecer tu contraseña.');
       }
     } finally {
       setLoading(false);
@@ -194,7 +229,6 @@ export default function AuthModal({ isOpen, onClose }: AuthModalProps) {
         className="w-full sm:max-w-md bg-surface text-ink rounded-t-2xl sm:rounded-2xl border border-line shadow-2xl flex flex-col max-h-[92dvh] overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
-        {/* Cabecera */}
         <div className="px-6 py-5 border-b border-line flex items-center justify-between gap-4">
           <div className="flex items-center gap-3">
             <div className="w-10 h-10 rounded-xl bg-brand text-white font-extrabold text-lg flex items-center justify-center shrink-0">
@@ -206,7 +240,7 @@ export default function AuthModal({ isOpen, onClose }: AuthModalProps) {
                 {tab === 'register' && (registerStep === 'form' ? 'Crear cuenta' : 'Verificar correo')}
                 {tab === 'recovery' && 'Recuperar acceso'}
               </h2>
-              <p className="text-sm text-muted">RutaLink Perú</p>
+              <p className="text-sm text-muted">RutaLink Perú · {activeProvince.name}</p>
             </div>
           </div>
           <button
@@ -219,16 +253,12 @@ export default function AuthModal({ isOpen, onClose }: AuthModalProps) {
           </button>
         </div>
 
-        {/* Selector de pestaña */}
         {tab !== 'recovery' && registerStep === 'form' && (
           <div className="px-6 pt-4">
             <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-subtle border border-line">
               <button
                 type="button"
-                onClick={() => {
-                  setTab('login');
-                  resetMessages();
-                }}
+                onClick={() => setTab('login')}
                 className={`h-11 rounded-lg text-sm font-semibold transition-colors ${
                   tab === 'login'
                     ? 'bg-surface text-ink shadow-sm border border-line'
@@ -239,10 +269,7 @@ export default function AuthModal({ isOpen, onClose }: AuthModalProps) {
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  setTab('register');
-                  resetMessages();
-                }}
+                onClick={() => setTab('register')}
                 className={`h-11 rounded-lg text-sm font-semibold transition-colors ${
                   tab === 'register'
                     ? 'bg-surface text-ink shadow-sm border border-line'
@@ -255,22 +282,7 @@ export default function AuthModal({ isOpen, onClose }: AuthModalProps) {
           </div>
         )}
 
-        {/* Contenido */}
         <div className="flex-1 overflow-y-auto px-6 py-5 space-y-4">
-          {errorMsg && (
-            <div className="p-3.5 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 text-red-700 dark:text-red-300 text-sm flex items-start gap-2.5">
-              <AlertCircle className="w-5 h-5 shrink-0 mt-0.5" />
-              <span>{errorMsg}</span>
-            </div>
-          )}
-
-          {successMsg && (
-            <div className="p-3.5 rounded-xl bg-brand/10 border border-brand/30 text-brand text-sm flex items-start gap-2.5">
-              <CheckCircle2 className="w-5 h-5 shrink-0 mt-0.5" />
-              <span>{successMsg}</span>
-            </div>
-          )}
-
           {tab === 'login' && (
             <form onSubmit={handleLogin} className="space-y-4">
               <div className="space-y-1.5">
@@ -283,7 +295,7 @@ export default function AuthModal({ isOpen, onClose }: AuthModalProps) {
                     value={email}
                     onChange={(e) => setEmail(e.target.value)}
                     placeholder="nombre@correo.com"
-                    className="w-full h-12 pl-11 pr-4 rounded-xl bg-subtle/60 border border-line text-base text-ink placeholder:text-muted focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand"
+                    className="w-full h-12 pl-11 pr-4 rounded-xl bg-subtle/60 border border-line text-base text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand"
                   />
                 </div>
               </div>
@@ -293,10 +305,7 @@ export default function AuthModal({ isOpen, onClose }: AuthModalProps) {
                   <label className="block text-sm font-semibold text-ink">Contraseña</label>
                   <button
                     type="button"
-                    onClick={() => {
-                      setTab('recovery');
-                      resetMessages();
-                    }}
+                    onClick={() => setTab('recovery')}
                     className="text-sm font-semibold text-brand hover:underline"
                   >
                     ¿La olvidaste?
@@ -310,7 +319,7 @@ export default function AuthModal({ isOpen, onClose }: AuthModalProps) {
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
                     placeholder="Tu contraseña"
-                    className="w-full h-12 pl-11 pr-12 rounded-xl bg-subtle/60 border border-line text-base text-ink placeholder:text-muted focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand"
+                    className="w-full h-12 pl-11 pr-12 rounded-xl bg-subtle/60 border border-line text-base text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand"
                   />
                   <button
                     type="button"
@@ -345,7 +354,7 @@ export default function AuthModal({ isOpen, onClose }: AuthModalProps) {
                     value={fullName}
                     onChange={(e) => setFullName(e.target.value)}
                     placeholder="Ej. Lucía Fernández"
-                    className="w-full h-12 pl-11 pr-4 rounded-xl bg-subtle/60 border border-line text-base text-ink placeholder:text-muted focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand"
+                    className="w-full h-12 pl-11 pr-4 rounded-xl bg-subtle/60 border border-line text-base text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand"
                   />
                 </div>
               </div>
@@ -360,7 +369,7 @@ export default function AuthModal({ isOpen, onClose }: AuthModalProps) {
                     value={email}
                     onChange={(e) => setEmail(e.target.value)}
                     placeholder="nombre@correo.com"
-                    className="w-full h-12 pl-11 pr-4 rounded-xl bg-subtle/60 border border-line text-base text-ink placeholder:text-muted focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand"
+                    className="w-full h-12 pl-11 pr-4 rounded-xl bg-subtle/60 border border-line text-base text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand"
                   />
                 </div>
               </div>
@@ -374,7 +383,7 @@ export default function AuthModal({ isOpen, onClose }: AuthModalProps) {
                     value={phone}
                     onChange={(e) => setPhone(e.target.value)}
                     placeholder="987 654 321"
-                    className="w-full h-12 pl-11 pr-4 rounded-xl bg-subtle/60 border border-line text-base text-ink placeholder:text-muted focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand"
+                    className="w-full h-12 pl-11 pr-4 rounded-xl bg-subtle/60 border border-line text-base text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand"
                   />
                 </div>
               </div>
@@ -390,7 +399,7 @@ export default function AuthModal({ isOpen, onClose }: AuthModalProps) {
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
                     placeholder="Mínimo 6 caracteres"
-                    className="w-full h-12 pl-11 pr-12 rounded-xl bg-subtle/60 border border-line text-base text-ink placeholder:text-muted focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand"
+                    className="w-full h-12 pl-11 pr-12 rounded-xl bg-subtle/60 border border-line text-base text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand"
                   />
                   <button
                     type="button"
@@ -403,9 +412,9 @@ export default function AuthModal({ isOpen, onClose }: AuthModalProps) {
               </div>
 
               <div className="space-y-2">
-                <label className="block text-sm font-semibold text-ink">¿Cómo usarás RutaLink?</label>
+                <label className="block text-sm font-semibold text-ink">Tipo de cuenta</label>
                 <div className="grid grid-cols-1 gap-2">
-                  {ROLE_OPTIONS.map((opt) => (
+                  {PUBLIC_ROLES.map((opt) => (
                     <button
                       key={opt.value}
                       type="button"
@@ -417,11 +426,60 @@ export default function AuthModal({ isOpen, onClose }: AuthModalProps) {
                       }`}
                     >
                       <div className="text-sm font-semibold text-ink">{opt.label}</div>
-                      <div className="text-[13px] text-muted">{opt.desc}</div>
+                      <div className="text-xs text-muted mt-0.5">{opt.desc}</div>
                     </button>
                   ))}
                 </div>
+                <p className="text-xs text-muted">
+                  Nota: Los <strong>Encargados de Paradero</strong> son acreditados directamente por su Administrador de empresa con turno horario (TBAC).
+                </p>
               </div>
+
+              {/* Pasarela extra de seguridad: Conductor Afiliado */}
+              {role === 'CONDUCTOR_AFILIADO' && (
+                <div className="p-4 rounded-xl bg-amberway/10 border border-amberway/40 space-y-2">
+                  <label className="block text-sm font-bold text-ink flex items-center gap-1.5">
+                    <Ticket className="w-4 h-4 text-amberway" />
+                    Código de invitación de empresa / comité
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={inviteCode}
+                    onChange={(e) => setInviteCode(e.target.value.toUpperCase())}
+                    placeholder="Ej. RL-1502-A4F1"
+                    className="w-full h-11 px-3.5 rounded-xl bg-surface border border-line font-mono text-base uppercase text-ink"
+                  />
+                  <p className="text-xs text-muted">
+                    Solicita este código al Administrador de tu empresa de transporte.
+                  </p>
+                </div>
+              )}
+
+              {/* Pasarela robusta: Administrador de Empresa / Comité */}
+              {role === 'ADMIN_EMPRESA' && (
+                <div className="p-4 rounded-xl bg-brand/10 border border-brand/40 space-y-3">
+                  <div className="text-sm font-bold text-ink flex items-center gap-1.5">
+                    <Building2 className="w-4 h-4 text-brand" />
+                    Datos de tu Empresa o Comité ({activeProvince.name})
+                  </div>
+                  <input
+                    type="text"
+                    required
+                    value={companyName}
+                    onChange={(e) => setCompanyName(e.target.value)}
+                    placeholder="Nombre oficial (ej. Comité Express UNAB)"
+                    className="w-full h-11 px-3.5 rounded-xl bg-surface border border-line text-sm text-ink"
+                  />
+                  <input
+                    type="text"
+                    value={companyFareRange}
+                    onChange={(e) => setCompanyFareRange(e.target.value)}
+                    placeholder="Tarifa referencial (ej. S/ 2.00 - S/ 5.00)"
+                    className="w-full h-11 px-3.5 rounded-xl bg-surface border border-line text-sm text-ink"
+                  />
+                </div>
+              )}
 
               <button
                 type="submit"
@@ -439,7 +497,7 @@ export default function AuthModal({ isOpen, onClose }: AuthModalProps) {
               <div className="p-4 rounded-xl bg-subtle/60 border border-line flex items-start gap-3">
                 <ShieldCheck className="w-6 h-6 text-brand shrink-0 mt-0.5" />
                 <div className="text-sm text-ink leading-relaxed">
-                  Revisa tu bandeja de entrada en <strong>{email}</strong> e ingresa el código de 6 dígitos enviado desde <span className="font-mono text-xs">no-reply@rutalink.app</span>.
+                  Revisa tu correo <strong>{email}</strong> e ingresa el código de 6 dígitos enviado desde <span className="font-mono text-xs">no-reply@rutalink.app</span>.
                 </div>
               </div>
 
@@ -463,16 +521,13 @@ export default function AuthModal({ isOpen, onClose }: AuthModalProps) {
                 disabled={loading || otpCode.length !== 6}
                 className="w-full h-12 rounded-xl bg-brand hover:bg-brand-hover text-white text-base font-semibold transition-colors disabled:opacity-50"
               >
-                {loading ? 'Verificando y creando cuenta…' : 'Confirmar y activar cuenta'}
+                {loading ? 'Activando cuenta…' : 'Confirmar y activar cuenta'}
               </button>
 
               <div className="flex items-center justify-between gap-2 pt-1">
                 <button
                   type="button"
-                  onClick={() => {
-                    setRegisterStep('form');
-                    resetMessages();
-                  }}
+                  onClick={() => setRegisterStep('form')}
                   className="text-sm font-semibold text-muted hover:text-ink flex items-center gap-1"
                 >
                   <ArrowLeft className="w-4 h-4" />
@@ -482,7 +537,6 @@ export default function AuthModal({ isOpen, onClose }: AuthModalProps) {
                   type="button"
                   disabled={resendCooldown > 0 || loading}
                   onClick={async () => {
-                    resetMessages();
                     setLoading(true);
                     try {
                       await sendVerificationOtp();
@@ -503,36 +557,27 @@ export default function AuthModal({ isOpen, onClose }: AuthModalProps) {
               <p className="text-sm text-muted leading-relaxed">
                 Ingresa tu correo electrónico y te enviaremos un enlace seguro para restablecer tu contraseña.
               </p>
-
-              <div className="space-y-1.5">
-                <label className="block text-sm font-semibold text-ink">Correo registrado</label>
-                <div className="relative">
-                  <KeyRound className="w-5 h-5 text-muted absolute left-3.5 top-1/2 -translate-y-1/2" />
-                  <input
-                    type="email"
-                    required
-                    value={email}
-                    onChange={(e) => setEmail(e.target.value)}
-                    placeholder="nombre@correo.com"
-                    className="w-full h-12 pl-11 pr-4 rounded-xl bg-subtle/60 border border-line text-base text-ink placeholder:text-muted focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand"
-                  />
-                </div>
+              <div className="relative">
+                <KeyRound className="w-5 h-5 text-muted absolute left-3.5 top-1/2 -translate-y-1/2" />
+                <input
+                  type="email"
+                  required
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder="nombre@correo.com"
+                  className="w-full h-12 pl-11 pr-4 rounded-xl bg-subtle/60 border border-line text-base text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand"
+                />
               </div>
-
               <button
                 type="submit"
                 disabled={loading}
-                className="w-full h-12 rounded-xl bg-brand hover:bg-brand-hover text-white text-base font-semibold transition-colors disabled:opacity-60"
+                className="w-full h-12 rounded-xl bg-brand hover:bg-brand-hover text-white text-base font-semibold disabled:opacity-60"
               >
                 {loading ? 'Enviando…' : 'Enviar enlace de recuperación'}
               </button>
-
               <button
                 type="button"
-                onClick={() => {
-                  setTab('login');
-                  resetMessages();
-                }}
+                onClick={() => setTab('login')}
                 className="w-full h-11 rounded-xl border border-line text-sm font-semibold text-ink hover:bg-subtle"
               >
                 Volver a iniciar sesión
