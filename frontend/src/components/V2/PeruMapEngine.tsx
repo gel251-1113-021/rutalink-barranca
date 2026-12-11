@@ -10,10 +10,13 @@ import {
 } from '../../lib/geo/peruProvinces';
 import { encodePlusCode } from '../../lib/geo/plusCodes';
 import { StopPoint, VehicleUnit } from '../../types';
+import { LivePresenceItem, LiveRoadReport } from '../../lib/realtimeClient';
 
 interface PeruMapEngineProps {
   vehicles: VehicleUnit[];
   stops: StopPoint[];
+  liveUsers?: LivePresenceItem[];
+  liveReports?: LiveRoadReport[];
   onSelectVehicle?: (vehicle: VehicleUnit) => void;
   onSelectStop?: (stop: StopPoint) => void;
   flyToTarget?: { lat: number; lng: number; zoom?: number; ts: number } | null;
@@ -158,6 +161,8 @@ let pmtilesProtocolRegistered = false;
 export default function PeruMapEngine({
   vehicles,
   stops,
+  liveUsers = [],
+  liveReports = [],
   onSelectVehicle,
   onSelectStop,
   flyToTarget,
@@ -505,6 +510,45 @@ export default function PeruMapEngine({
       });
     }
 
+    // Usuarios transmitiendo GPS en tiempo real (Choferes y Pasajeros en vivo)
+    liveUsers.forEach((lu) => {
+      if (!Number.isFinite(lu.lat) || !Number.isFinite(lu.lng)) return;
+      const isDriver = lu.role === 'CONDUCTOR';
+      const el = document.createElement('div');
+      el.className = isDriver
+        ? 'px-2.5 py-1 rounded-full bg-[#0D7A5F] text-white border-2 border-white shadow-lg text-xs font-bold whitespace-nowrap ring-4 ring-[#0D7A5F]/25'
+        : 'px-2.5 py-1 rounded-full bg-[#D97706] text-white border-2 border-white shadow-lg text-xs font-bold whitespace-nowrap ring-4 ring-[#D97706]/25';
+      el.textContent = isDriver
+        ? `● ${lu.plate || lu.userName}`
+        : `Esperando · ${lu.userName.split(' ')[0]}`;
+      const marker = new maplibregl.Marker({ element: el })
+        .setLngLat([lu.lng, lu.lat])
+        .addTo(map);
+      markersRef.current.push(marker);
+    });
+
+    // Reportes viales en tiempo real (Tráfico, Accidente, Obra, Cierre, Policía)
+    const REPORT_LABELS: Record<string, string> = {
+      TRAFICO: 'Tráfico',
+      ACCIDENTE: 'Accidente',
+      OBRA: 'Obra vial',
+      CIERRE: 'Vía cerrada',
+      POLICIA: 'Control',
+      PARADERO_LLENO: 'Paradero lleno',
+    };
+    liveReports.forEach((rep) => {
+      if (!Number.isFinite(rep.lat) || !Number.isFinite(rep.lng)) return;
+      const el = document.createElement('div');
+      el.className =
+        'px-2.5 py-1 rounded-lg bg-[#DC2626] text-white border-2 border-white shadow-lg text-xs font-bold whitespace-nowrap';
+      el.textContent = `! ${REPORT_LABELS[rep.category] || rep.category}`;
+      el.title = rep.description || rep.category;
+      const marker = new maplibregl.Marker({ element: el })
+        .setLngLat([rep.lng, rep.lat])
+        .addTo(map);
+      markersRef.current.push(marker);
+    });
+
     // Capas personalizadas (My Maps / CSV)
     customLayers.forEach((layer) => {
       if (!layer.visible) return;
@@ -527,6 +571,8 @@ export default function PeruMapEngine({
     measurePoints,
     stops,
     vehicles,
+    liveUsers,
+    liveReports,
     showStopsLayer,
     showVehiclesLayer,
     customLayers,

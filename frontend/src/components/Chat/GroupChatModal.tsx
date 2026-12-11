@@ -4,6 +4,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { X, Send, Users, MessageSquare, CheckCheck } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { useMapStore } from '../../store/useMapStore';
+import { getRealtimeSocket } from '../../lib/realtimeClient';
 
 interface GroupChatModalProps {
   isOpen: boolean;
@@ -85,6 +86,39 @@ export default function GroupChatModal({ isOpen, onClose }: GroupChatModalProps)
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages, isOpen]);
 
+  // Suscripción en tiempo real a la sala del canal vía Socket.io
+  useEffect(() => {
+    if (!isOpen) return;
+    const sock = getRealtimeSocket();
+    if (!sock) return;
+
+    sock.emit('join_group', selectedChannelId);
+    const onNewMsg = (incoming: any) => {
+      if (!incoming?.text) return;
+      setMessages((prev) => {
+        if (prev.some((m) => m.id === incoming.id)) return prev;
+        return [
+          ...prev,
+          {
+            id: incoming.id || `sock-${Date.now()}`,
+            senderName: incoming.senderName || 'Usuario',
+            senderRole: incoming.senderRole || 'PASAJERO',
+            text: incoming.text,
+            time:
+              incoming.time ||
+              new Date().toLocaleTimeString('es-PE', { hour: '2-digit', minute: '2-digit' }),
+            isMine: false,
+          },
+        ];
+      });
+    };
+
+    sock.on('new_group_message', onNewMsg);
+    return () => {
+      sock.off('new_group_message', onNewMsg);
+    };
+  }, [isOpen, selectedChannelId]);
+
   if (!isOpen) return null;
 
   const activeChannel =
@@ -93,17 +127,23 @@ export default function GroupChatModal({ isOpen, onClose }: GroupChatModalProps)
   const sendMessage = (text: string) => {
     const clean = text.trim();
     if (!clean) return;
-    setMessages((prev) => [
-      ...prev,
-      {
-        id: `msg-${Date.now()}`,
-        senderName: profile?.full_name || 'Tú',
-        senderRole: profile?.active_role || 'PASAJERO',
-        text: clean,
-        time: new Date().toLocaleTimeString('es-PE', { hour: '2-digit', minute: '2-digit' }),
-        isMine: true,
-      },
-    ]);
+    const msgObj: ChatMessage = {
+      id: `msg-${Date.now()}`,
+      senderName: profile?.full_name || 'Tú',
+      senderRole: profile?.active_role || 'PASAJERO',
+      text: clean,
+      time: new Date().toLocaleTimeString('es-PE', { hour: '2-digit', minute: '2-digit' }),
+      isMine: true,
+    };
+    setMessages((prev) => [...prev, msgObj]);
+
+    const sock = getRealtimeSocket();
+    if (sock) {
+      sock.emit('send_group_message', {
+        groupId: activeChannel.id,
+        message: msgObj,
+      });
+    }
     setInputText('');
   };
 

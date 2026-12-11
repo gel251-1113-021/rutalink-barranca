@@ -46,7 +46,9 @@ export default function ProfileModal({ isOpen, onClose }: ProfileModalProps) {
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   const [showDeleteZone, setShowDeleteZone] = useState(false);
+  const [deleteMethod, setDeleteMethod] = useState<'password' | 'otp'>('password');
   const [deleteCode, setDeleteCode] = useState('');
+  const [sendingDeleteOtp, setSendingDeleteOtp] = useState(false);
   const [deleting, setDeleting] = useState(false);
 
   useEffect(() => {
@@ -108,6 +110,29 @@ export default function ProfileModal({ isOpen, onClose }: ProfileModalProps) {
   const handleLogout = async () => {
     await logout();
     onClose();
+  };
+
+  const handleSendDeleteOtp = async () => {
+    const email = user?.email || profile?.email;
+    if (!email) return;
+    setSendingDeleteOtp(true);
+    setFeedback(null);
+    try {
+      const apiUrl = process.env.NEXT_PUBLIC_API_URL || 'https://api.rutalink.app';
+      const res = await fetch(`${apiUrl}/api/auth/otp/send`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email, purpose: 'delete_account' }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setFeedback({ type: 'err', text: data.error || 'No se pudo enviar el código.' });
+      } else {
+        setFeedback({ type: 'ok', text: `Código de 6 dígitos enviado a ${email} desde no-reply@rutalink.app.` });
+      }
+    } finally {
+      setSendingDeleteOtp(false);
+    }
   };
 
   const handleDeleteAccount = async () => {
@@ -314,15 +339,56 @@ export default function ProfileModal({ isOpen, onClose }: ProfileModalProps) {
               </button>
             ) : (
               <div className="p-4 rounded-xl bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900 space-y-3">
+                <div className="grid grid-cols-2 gap-1 p-1 rounded-lg bg-surface border border-red-200 dark:border-red-900">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDeleteMethod('password');
+                      setDeleteCode('');
+                    }}
+                    className={`h-9 rounded-md text-xs font-semibold ${
+                      deleteMethod === 'password' ? 'bg-red-600 text-white' : 'text-ink'
+                    }`}
+                  >
+                    Con mi contraseña
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDeleteMethod('otp');
+                      setDeleteCode('');
+                    }}
+                    className={`h-9 rounded-md text-xs font-semibold ${
+                      deleteMethod === 'otp' ? 'bg-red-600 text-white' : 'text-ink'
+                    }`}
+                  >
+                    Código a mi correo
+                  </button>
+                </div>
+
+                {deleteMethod === 'otp' && (
+                  <button
+                    type="button"
+                    disabled={sendingDeleteOtp}
+                    onClick={handleSendDeleteOtp}
+                    className="w-full h-10 rounded-xl bg-surface border border-red-300 text-sm font-semibold text-red-700 hover:bg-red-50 disabled:opacity-50"
+                  >
+                    {sendingDeleteOtp ? 'Enviando código…' : 'Enviar código de 6 dígitos a mi correo'}
+                  </button>
+                )}
+
                 <p className="text-sm text-red-700 dark:text-red-300">
-                  Esta acción borra permanentemente tu cuenta y perfil. Ingresa tu <strong>contraseña actual</strong> para confirmar:
+                  {deleteMethod === 'password'
+                    ? 'Ingresa tu contraseña actual para eliminar tu cuenta permanentemente:'
+                    : 'Ingresa el código de 6 dígitos recibido en tu correo:'}
                 </p>
                 <div className="flex flex-col sm:flex-row gap-2">
                   <input
-                    type="password"
+                    type={deleteMethod === 'password' ? 'password' : 'text'}
+                    maxLength={deleteMethod === 'otp' ? 6 : 64}
                     value={deleteCode}
                     onChange={(e) => setDeleteCode(e.target.value)}
-                    placeholder="Tu contraseña actual"
+                    placeholder={deleteMethod === 'password' ? 'Tu contraseña actual' : 'Código de 6 dígitos'}
                     className="flex-1 h-11 px-3.5 rounded-xl bg-surface border border-red-300 text-base text-ink"
                   />
                   <button

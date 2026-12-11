@@ -3,6 +3,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import dynamic from 'next/dynamic';
 import {
+  AlertTriangle,
   Car,
   Check,
   ChevronLeft,
@@ -11,6 +12,7 @@ import {
   Compass,
   Copy,
   Crosshair,
+  Hand,
   Layers,
   MapPin,
   MessageSquare,
@@ -18,9 +20,11 @@ import {
   Navigation,
   ParkingSquare,
   Plus,
+  Radio,
   Ruler,
   Search,
   Shapes,
+  Share2,
   Sun,
   Trash2,
   Undo2,
@@ -31,6 +35,12 @@ import {
 import { useMapStore } from '../../store/useMapStore';
 import { useAuth } from '../../context/AuthContext';
 import { supabase } from '../../lib/supabase';
+import {
+  connectRealtimeSocket,
+  getRealtimeSocket,
+  LivePresenceItem,
+  LiveRoadReport,
+} from '../../lib/realtimeClient';
 import { StopPoint, VehicleUnit } from '../../types';
 import {
   getProvinceBBox,
@@ -79,7 +89,7 @@ interface SearchResultItem {
   distanceMeters?: number;
 }
 
-const API_URL = process.env.NEXT_PUBLIC_API_URL || 'https://rutalink-backend.onrender.com';
+const API_URL = process.env.NEXT_PUBLIC_API_URL || 'https://api.rutalink.app';
 
 export default function MapWorkspaceShell() {
   const { user, profile, isGuest } = useAuth();
@@ -128,9 +138,15 @@ export default function MapWorkspaceShell() {
   const [isSearching, setIsSearching] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
 
-  // Datos operativos de movilidad (Backend provincial + Supabase)
+  // Datos operativos de movilidad (Backend provincial + Supabase + Tiempo Real)
   const [vehicles, setVehicles] = useState<VehicleUnit[]>([]);
   const [stops, setStops] = useState<StopPoint[]>([]);
+  const [liveUsers, setLiveUsers] = useState<LivePresenceItem[]>([]);
+  const [liveReports, setLiveReports] = useState<LiveRoadReport[]>([]);
+  const [realtimeConnected, setRealtimeConnected] = useState(false);
+  const [isBroadcastingLive, setIsBroadcastingLive] = useState(false);
+  const [showReportPicker, setShowReportPicker] = useState(false);
+  const watchIdRef = useRef<number | null>(null);
 
   // Demarcación de paraderos (Solo Admin / Despachador)
   const [showDemarcateForm, setShowDemarcateForm] = useState(false);
@@ -199,11 +215,14 @@ export default function MapWorkspaceShell() {
     return () => clearTimeout(t);
   }, [provinceBannerMessage, clearProvinceBanner]);
 
-  // Cargar paraderos demarcados y vehículos de la provincia activa
+  // Cargar paraderos demarcados, reportes viales y vehículos de la provincia activa
   const loadProvincialMobility = useCallback(async () => {
     try {
-      const [stopsRes, vQuery] = await Promise.all([
+      const [stopsRes, reportsRes, vQuery] = await Promise.all([
         fetch(`${API_URL}/api/stops`, {
+          headers: { 'X-Province-Id': activeProvince.ubigeo },
+        }).catch(() => null),
+        fetch(`${API_URL}/api/reports`, {
           headers: { 'X-Province-Id': activeProvince.ubigeo },
         }).catch(() => null),
         supabase
@@ -219,6 +238,12 @@ export default function MapWorkspaceShell() {
           setStops(json.stops as StopPoint[]);
         }
       }
+      if (reportsRes && reportsRes.ok) {
+        const json = await reportsRes.json();
+        if (Array.isArray(json.reports)) {
+          setLiveReports(json.reports as LiveRoadReport[]);
+        }
+      }
       if (Array.isArray(vQuery.data)) {
         setVehicles(vQuery.data as unknown as VehicleUnit[]);
       }
@@ -230,6 +255,179 @@ export default function MapWorkspaceShell() {
   useEffect(() => {
     loadProvincialMobility();
   }, [loadProvincialMobility]);
+
+  // Conexión Socket.io en Tiempo Real por Provincia (visible para todos)
+  useEffect(() => {
+    let active = true;
+    let currentSock: any = null;
+
+    connectRealtimeSocket(activeProvince.ubigeo)
+      .then((sock) => {
+        if (!active) return;
+        currentSock = sock;
+        setRealtimeConnected(sock.connected);
+
+        sock.on('connect', () => setRealtimeConnected(true));
+        sock.on('disconnect', () => setRealtimeConnected(false));
+
+        sock.on('user_presence_updated', (list: LivePresenceItem[]) => {
+          if (Array.isArray(list)) setLiveUsers(list);
+        });
+
+        sock.on('user_presence_single_moved', (moved: LivePresenceItem) => {
+          setLiveUsers((prev) => {
+            const idx = prev.findIndex((u) => u.userId === moved.userId);
+            if (idx === -1) return [...prev, moved];
+            const next = [...prev];
+            next[idx] = moved;
+            return next;
+          });
+        });
+
+        sock.on('user_presence_removed', (data: { userId: string }) => {
+          setLiveUsers((prev) => prev.filter((u) => u.userId !== data.userId));
+        });
+
+        sock.on('live_report_created', (rep: LiveRoadReport) => {
+          setLiveReports((prev) => [rep, ...prev.filter((r) => r.id !== rep.id)]);
+        });
+
+        sock.on('cabin_seat_updated', (data: { vehicleId: string; seatLayout: any[] }) => {
+          setVehicles((prev) =>
+            prev.map((v) => (v.id === data.vehicleId ? { ...v, seat_layout: data.seatLayout } : v))
+          );
+        });
+      })
+      .catch(() => null);
+
+    return () => {
+      active = false;
+      if (currentSock) {
+        currentSock.off('user_presence_updated');
+        currentSock.off('user_presence_single_moved');
+        currentSock.off('user_presence_removed');
+        currentSock.off('live_report_created');
+        currentSock.off('cabin_seat_updated');
+      }
+    };
+  }, [activeProvince.ubigeo, user?.id]);
+
+  // Activar / Detener transmisión GPS en vivo (Conductor o Pasajero esperando)
+  const toggleLiveBroadcast = () => {
+    if (isGuest) {
+      setAuthModalOpen(true);
+      return;
+    }
+    const sock = getRealtimeSocket();
+    if (isBroadcastingLive) {
+      if (watchIdRef.current !== null && navigator.geolocation) {
+        navigator.geolocation.clearWatch(watchIdRef.current);
+        watchIdRef.current = null;
+      }
+      sock?.emit('user_stop_broadcast');
+      setIsBroadcastingLive(false);
+      setStopFeedback('Transmisión GPS en vivo detenida.');
+      return;
+    }
+
+    const myVeh = vehicles.find((v) => v.owner_id === user?.id);
+    const startWithCoords = (lat: number, lng: number) => {
+      sock?.emit('user_start_broadcast', {
+        userName: profile?.full_name || 'Usuario',
+        role: isDriverRole ? 'CONDUCTOR' : 'PASAJERO',
+        ubigeo: activeProvince.ubigeo,
+        lat,
+        lng,
+        driverStatus: 'DISPONIBLE',
+        plate: myVeh?.plate,
+        brandModel: myVeh?.brand_model,
+      });
+      setIsBroadcastingLive(true);
+      setStopFeedback(
+        isDriverRole
+          ? `Transmitiendo tu unidad en vivo en ${activeProvince.name}.`
+          : `Señal "Estoy esperando aquí" activa en ${activeProvince.name} para conductores cercanos.`
+      );
+    };
+
+    const fallbackLat = userGps?.lat ?? activeProvince.center[1];
+    const fallbackLng = userGps?.lng ?? activeProvince.center[0];
+    startWithCoords(fallbackLat, fallbackLng);
+
+    if (navigator.geolocation) {
+      watchIdRef.current = navigator.geolocation.watchPosition(
+        (pos) => {
+          const { latitude, longitude, heading } = pos.coords;
+          updateGpsPosition(latitude, longitude, 'real');
+          sock?.emit('user_update_coords', {
+            lat: latitude,
+            lng: longitude,
+            heading: heading ?? undefined,
+            ubigeo: activeProvince.ubigeo,
+          });
+          if (isDriverRole && myVeh?.id) {
+            sock?.emit('driver_gps_update', {
+              vehicleId: myVeh.id,
+              lat: latitude,
+              lng: longitude,
+              heading: heading ?? undefined,
+              ubigeo: activeProvince.ubigeo,
+            });
+          }
+        },
+        () => null,
+        { enableHighAccuracy: true, maximumAge: 5000 }
+      );
+    }
+  };
+
+  // Reportar incidencia vial en vivo (Tráfico, Accidente, Obra, Cierre, Policía, Paradero lleno)
+  const handleQuickReport = async (
+    category: 'TRAFICO' | 'ACCIDENTE' | 'OBRA' | 'CIERRE' | 'POLICIA' | 'PARADERO_LLENO'
+  ) => {
+    if (isGuest) {
+      setAuthModalOpen(true);
+      return;
+    }
+    const target = selectedPoint
+      ? { lat: selectedPoint.lat, lng: selectedPoint.lng }
+      : userGps || { lat: activeProvince.center[1], lng: activeProvince.center[0] };
+
+    const { data: sessionData } = await supabase.auth.getSession();
+    const token = sessionData.session?.access_token;
+    if (!token) return;
+
+    const res = await fetch(`${API_URL}/api/reports`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+        'X-Province-Id': activeProvince.ubigeo,
+      },
+      body: JSON.stringify({
+        category,
+        lat: target.lat,
+        lng: target.lng,
+        description: `Reportado en ${activeProvince.name}`,
+      }),
+    });
+    if (res.ok) {
+      setShowReportPicker(false);
+      setStopFeedback(`Reporte vial (${category.replace('_', ' ')}) publicado en vivo en ${activeProvince.name}.`);
+    }
+  };
+
+  // Compartir ubicación / Viaje Seguro por WhatsApp
+  const handleShareSafeTrip = () => {
+    const loc = userGps || (selectedPoint ? { lat: selectedPoint.lat, lng: selectedPoint.lng } : { lat: activeProvince.center[1], lng: activeProvince.center[0] });
+    const pc = encodePlusCode(loc.lat, loc.lng);
+    const msg = `Viaje Seguro RutaLink · Estoy en ${activeProvince.name} (${activeProvince.department}). Plus Code: ${pc} · Ver ubicación: https://rutalink.app/?lat=${loc.lat.toFixed(5)}&lng=${loc.lng.toFixed(5)}`;
+    const phone = profile?.emergency_contact_phone?.replace(/\D/g, '') || '';
+    const waUrl = phone
+      ? `https://wa.me/${phone.startsWith('51') ? phone : `51${phone}`}?text=${encodeURIComponent(msg)}`
+      : `https://wa.me/?text=${encodeURIComponent(msg)}`;
+    window.open(waUrl, '_blank', 'noopener,noreferrer');
+  };
 
   // Demarcar nuevo paradero en la provincia activa (Admin / Despachador)
   const handleDemarcateStop = async (e: React.FormEvent) => {
@@ -943,24 +1141,108 @@ export default function MapWorkspaceShell() {
           <div className="space-y-4">
             <div className="p-4 rounded-2xl bg-subtle/60 border border-line">
               <div className="flex items-center justify-between gap-2">
-                <div className="text-sm font-semibold text-ink">
-                  Movilidad — {activeProvince.name}
+                <div className="flex items-center gap-2 text-sm font-semibold text-ink">
+                  <span
+                    className={`w-2.5 h-2.5 rounded-full ${
+                      realtimeConnected ? 'bg-brand' : 'bg-muted'
+                    }`}
+                  />
+                  <span>{activeProvince.name} · {realtimeConnected ? 'En vivo' : 'Conectando…'}</span>
                 </div>
                 <span className="text-xs font-semibold px-2.5 py-1 rounded-lg bg-surface border border-line text-brand">
                   {isGuest ? 'Invitado' : activeRole.replace(/_/g, ' ')}
                 </span>
               </div>
-              <div className="grid grid-cols-2 gap-3 mt-3">
-                <div className="p-3 rounded-xl bg-surface border border-line">
-                  <div className="text-xs text-muted">Paraderos demarcados</div>
-                  <div className="text-2xl font-bold text-ink mt-0.5">{stops.length}</div>
+              <div className="grid grid-cols-3 gap-2 mt-3">
+                <div className="p-2.5 rounded-xl bg-surface border border-line">
+                  <div className="text-xs text-muted">En vivo</div>
+                  <div className="text-xl font-bold text-brand mt-0.5">{liveUsers.length}</div>
                 </div>
-                <div className="p-3 rounded-xl bg-surface border border-line">
-                  <div className="text-xs text-muted">Unidades activas</div>
-                  <div className="text-2xl font-bold text-ink mt-0.5">{vehicles.length}</div>
+                <div className="p-2.5 rounded-xl bg-surface border border-line">
+                  <div className="text-xs text-muted">Paraderos</div>
+                  <div className="text-xl font-bold text-ink mt-0.5">{stops.length}</div>
+                </div>
+                <div className="p-2.5 rounded-xl bg-surface border border-line">
+                  <div className="text-xs text-muted">Reportes</div>
+                  <div className="text-xl font-bold text-amberway mt-0.5">{liveReports.length}</div>
                 </div>
               </div>
             </div>
+
+            {/* Acción principal en tiempo real según el rol */}
+            <div className="grid grid-cols-1 gap-2">
+              <button
+                type="button"
+                onClick={toggleLiveBroadcast}
+                className={`w-full h-12 px-4 rounded-xl border text-sm font-bold flex items-center justify-between transition-colors ${
+                  isBroadcastingLive
+                    ? 'bg-red-600 text-white border-red-600'
+                    : isDriverRole
+                    ? 'bg-brand text-white border-brand hover:bg-brand-hover'
+                    : 'bg-amberway text-white border-amberway hover:opacity-95'
+                }`}
+              >
+                <span className="flex items-center gap-2.5">
+                  {isDriverRole ? <Radio className="w-4 h-4" /> : <Hand className="w-4 h-4" />}
+                  {isBroadcastingLive
+                    ? 'Detener transmisión en vivo'
+                    : isDriverRole
+                    ? 'Transmitir mi unidad en vivo'
+                    : 'Estoy esperando aquí (avisar a choferes)'}
+                </span>
+                <span className="text-xs font-mono uppercase">
+                  {isBroadcastingLive ? 'ON' : 'OFF'}
+                </span>
+              </button>
+
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowReportPicker(!showReportPicker)}
+                  className="h-11 px-3 rounded-xl bg-surface hover:bg-subtle border border-line text-sm font-semibold text-ink flex items-center justify-center gap-2"
+                >
+                  <AlertTriangle className="w-4 h-4 text-amberway" />
+                  Reportar vía
+                </button>
+                <button
+                  type="button"
+                  onClick={handleShareSafeTrip}
+                  className="h-11 px-3 rounded-xl bg-surface hover:bg-subtle border border-line text-sm font-semibold text-ink flex items-center justify-center gap-2"
+                >
+                  <Share2 className="w-4 h-4 text-brand" />
+                  Viaje Seguro
+                </button>
+              </div>
+            </div>
+
+            {showReportPicker && (
+              <div className="p-3.5 rounded-xl bg-surface border border-amberway/40 space-y-2.5">
+                <div className="text-xs font-bold text-ink">
+                  Publicar alerta en vivo en {activeProvince.name} (expira en 45 min):
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  {(
+                    [
+                      { id: 'TRAFICO', label: 'Tráfico lento' },
+                      { id: 'ACCIDENTE', label: 'Accidente' },
+                      { id: 'OBRA', label: 'Obra vial' },
+                      { id: 'CIERRE', label: 'Vía cerrada' },
+                      { id: 'POLICIA', label: 'Control / Policía' },
+                      { id: 'PARADERO_LLENO', label: 'Paradero lleno' },
+                    ] as const
+                  ).map((rep) => (
+                    <button
+                      key={rep.id}
+                      type="button"
+                      onClick={() => handleQuickReport(rep.id)}
+                      className="h-10 px-3 rounded-lg bg-subtle hover:bg-amberway/15 border border-line text-xs font-semibold text-ink"
+                    >
+                      {rep.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
 
             {stopFeedback && (
               <div className="p-3.5 rounded-xl bg-brand/10 border border-brand/30 text-brand text-sm font-medium">
@@ -1201,6 +1483,8 @@ export default function MapWorkspaceShell() {
         <PeruMapEngine
           vehicles={vehicles}
           stops={stops}
+          liveUsers={liveUsers}
+          liveReports={liveReports}
           flyToTarget={flyToTarget}
           onSelectStop={(stop) => {
             setSelectedPoint({
@@ -1497,6 +1781,15 @@ export default function MapWorkspaceShell() {
         onOpenDesigner={() => {
           setDriverCockpitOpen(false);
           setVehicleDesignerOpen(true);
+        }}
+        onUpdateSeats={(layout) => {
+          const myVeh = vehicles.find((v) => v.owner_id === user?.id);
+          if (myVeh?.id) {
+            getRealtimeSocket()?.emit('toggle_cabin_seat', {
+              vehicleId: myVeh.id,
+              seatLayout: layout,
+            });
+          }
         }}
       />
       <VehicleDesignerModal

@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   X,
   Mail,
@@ -10,9 +10,11 @@ import {
   Eye,
   EyeOff,
   ArrowRight,
+  ArrowLeft,
   CheckCircle2,
   AlertCircle,
   KeyRound,
+  ShieldCheck,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { UserRole } from '../types';
@@ -24,11 +26,14 @@ interface AuthModalProps {
 
 type AuthTab = 'login' | 'register' | 'recovery';
 
+const API_URL = process.env.NEXT_PUBLIC_API_URL || 'https://api.rutalink.app';
+
 const ROLE_OPTIONS: Array<{ value: UserRole; label: string; desc: string }> = [
-  { value: 'PASAJERO', label: 'Pasajero', desc: 'Explora rutas, paraderos y viaja seguro' },
-  { value: 'CONDUCTOR_AFILIADO', label: 'Conductor afiliado', desc: 'Comité o empresa de transporte' },
-  { value: 'CONDUCTOR_INDEPENDIENTE', label: 'Conductor independiente', desc: 'Carreras pactadas 1 a 1' },
-  { value: 'ENCARGADO_PARADERO', label: 'Despachador', desc: 'Control de cola y salidas en paradero' },
+  { value: 'PASAJERO', label: 'Pasajero', desc: 'Explora rutas, paraderos cercanos y viaja seguro' },
+  { value: 'CONDUCTOR_AFILIADO', label: 'Conductor afiliado', desc: 'Comité o empresa de transporte formal' },
+  { value: 'CONDUCTOR_INDEPENDIENTE', label: 'Conductor independiente', desc: 'Carreras pactadas 1 a 1 con PIN seguro' },
+  { value: 'ENCARGADO_PARADERO', label: 'Despachador de paradero', desc: 'Control de cola, salidas y paraderos' },
+  { value: 'ADMIN_EMPRESA', label: 'Administrador de empresa / comité', desc: 'Demarca paraderos oficiales y gestiona flota' },
 ];
 
 export default function AuthModal({ isOpen, onClose }: AuthModalProps) {
@@ -42,9 +47,20 @@ export default function AuthModal({ isOpen, onClose }: AuthModalProps) {
   const [role, setRole] = useState<UserRole>('PASAJERO');
   const [showPassword, setShowPassword] = useState(false);
 
+  // Flujo profesional de verificación OTP en 2 pasos
+  const [registerStep, setRegisterStep] = useState<'form' | 'otp'>('form');
+  const [otpCode, setOtpCode] = useState('');
+  const [resendCooldown, setResendCooldown] = useState(0);
+
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (resendCooldown <= 0) return;
+    const t = setInterval(() => setResendCooldown((c) => Math.max(0, c - 1)), 1000);
+    return () => clearInterval(t);
+  }, [resendCooldown]);
 
   if (!isOpen) return null;
 
@@ -69,10 +85,30 @@ export default function AuthModal({ isOpen, onClose }: AuthModalProps) {
     }
   };
 
-  const handleRegister = async (e: React.FormEvent) => {
+  const sendVerificationOtp = async (): Promise<boolean> => {
+    const res = await fetch(`${API_URL}/api/auth/otp/send`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: email.trim().toLowerCase(),
+        purpose: 'register',
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      setErrorMsg(data.error || 'No se pudo enviar el código de verificación.');
+      if (data.cooldownRemaining) setResendCooldown(data.cooldownRemaining);
+      return false;
+    }
+    setResendCooldown(60);
+    setSuccessMsg(`Enviamos un código de 6 dígitos desde no-reply@rutalink.app a ${email.trim().toLowerCase()}.`);
+    return true;
+  };
+
+  const handleStartRegister = async (e: React.FormEvent) => {
     e.preventDefault();
     resetMessages();
-    if (!fullName.trim()) {
+    if (fullName.trim().length < 2) {
       setErrorMsg('Ingresa tu nombre completo.');
       return;
     }
@@ -82,10 +118,46 @@ export default function AuthModal({ isOpen, onClose }: AuthModalProps) {
     }
     setLoading(true);
     try {
-      const res = await register(email.trim(), password, fullName.trim(), phone.trim(), role);
-      if (res.error) {
-        setErrorMsg(res.error);
+      const sent = await sendVerificationOtp();
+      if (sent) {
+        setRegisterStep('otp');
+        setOtpCode('');
+      }
+    } catch {
+      setErrorMsg('No se pudo conectar con el servidor de verificación.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleConfirmRegisterOtp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    resetMessages();
+    if (!/^\d{6}$/.test(otpCode.trim())) {
+      setErrorMsg('Ingresa el código numérico de 6 dígitos enviado a tu correo.');
+      return;
+    }
+    setLoading(true);
+    try {
+      const verifyRes = await fetch(`${API_URL}/api/auth/otp/verify`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: email.trim().toLowerCase(),
+          code: otpCode.trim(),
+        }),
+      });
+      const verifyJson = await verifyRes.json().catch(() => ({}));
+      if (!verifyRes.ok) {
+        setErrorMsg(verifyJson.error || 'Código incorrecto o expirado.');
+        return;
+      }
+
+      const regRes = await register(email.trim(), password, fullName.trim(), phone.trim(), role);
+      if (regRes.error) {
+        setErrorMsg(regRes.error);
       } else {
+        setRegisterStep('form');
         onClose();
       }
     } finally {
@@ -106,7 +178,7 @@ export default function AuthModal({ isOpen, onClose }: AuthModalProps) {
       if (res.error) {
         setErrorMsg(res.error);
       } else {
-        setSuccessMsg('Enviamos las instrucciones de recuperación a tu correo.');
+        setSuccessMsg('Enviamos un enlace seguro de restablecimiento a tu correo.');
       }
     } finally {
       setLoading(false);
@@ -131,7 +203,7 @@ export default function AuthModal({ isOpen, onClose }: AuthModalProps) {
             <div>
               <h2 className="text-lg font-bold text-ink leading-tight">
                 {tab === 'login' && 'Iniciar sesión'}
-                {tab === 'register' && 'Crear cuenta'}
+                {tab === 'register' && (registerStep === 'form' ? 'Crear cuenta' : 'Verificar correo')}
                 {tab === 'recovery' && 'Recuperar acceso'}
               </h2>
               <p className="text-sm text-muted">RutaLink Perú</p>
@@ -147,8 +219,8 @@ export default function AuthModal({ isOpen, onClose }: AuthModalProps) {
           </button>
         </div>
 
-        {/* Selector de pestaña (solo login / registro) */}
-        {tab !== 'recovery' && (
+        {/* Selector de pestaña */}
+        {tab !== 'recovery' && registerStep === 'form' && (
           <div className="px-6 pt-4">
             <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-subtle border border-line">
               <button
@@ -261,8 +333,8 @@ export default function AuthModal({ isOpen, onClose }: AuthModalProps) {
             </form>
           )}
 
-          {tab === 'register' && (
-            <form onSubmit={handleRegister} className="space-y-4">
+          {tab === 'register' && registerStep === 'form' && (
+            <form onSubmit={handleStartRegister} className="space-y-4">
               <div className="space-y-1.5">
                 <label className="block text-sm font-semibold text-ink">Nombre completo</label>
                 <div className="relative">
@@ -294,7 +366,7 @@ export default function AuthModal({ isOpen, onClose }: AuthModalProps) {
               </div>
 
               <div className="space-y-1.5">
-                <label className="block text-sm font-semibold text-ink">Celular (opcional)</label>
+                <label className="block text-sm font-semibold text-ink">Celular</label>
                 <div className="relative">
                   <Phone className="w-5 h-5 text-muted absolute left-3.5 top-1/2 -translate-y-1/2" />
                   <input
@@ -331,7 +403,7 @@ export default function AuthModal({ isOpen, onClose }: AuthModalProps) {
               </div>
 
               <div className="space-y-2">
-                <label className="block text-sm font-semibold text-ink">Rol inicial</label>
+                <label className="block text-sm font-semibold text-ink">¿Cómo usarás RutaLink?</label>
                 <div className="grid grid-cols-1 gap-2">
                   {ROLE_OPTIONS.map((opt) => (
                     <button
@@ -356,9 +428,73 @@ export default function AuthModal({ isOpen, onClose }: AuthModalProps) {
                 disabled={loading}
                 className="w-full h-12 rounded-xl bg-brand hover:bg-brand-hover text-white text-base font-semibold flex items-center justify-center gap-2 transition-colors disabled:opacity-60"
               >
-                <span>{loading ? 'Creando cuenta…' : 'Crear cuenta gratis'}</span>
+                <span>{loading ? 'Enviando código…' : 'Continuar y verificar correo'}</span>
                 {!loading && <ArrowRight className="w-5 h-5" />}
               </button>
+            </form>
+          )}
+
+          {tab === 'register' && registerStep === 'otp' && (
+            <form onSubmit={handleConfirmRegisterOtp} className="space-y-5">
+              <div className="p-4 rounded-xl bg-subtle/60 border border-line flex items-start gap-3">
+                <ShieldCheck className="w-6 h-6 text-brand shrink-0 mt-0.5" />
+                <div className="text-sm text-ink leading-relaxed">
+                  Revisa tu bandeja de entrada en <strong>{email}</strong> e ingresa el código de 6 dígitos enviado desde <span className="font-mono text-xs">no-reply@rutalink.app</span>.
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="block text-sm font-semibold text-ink">Código de verificación</label>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  maxLength={6}
+                  required
+                  value={otpCode}
+                  onChange={(e) => setOtpCode(e.target.value.replace(/\D/g, ''))}
+                  placeholder="000000"
+                  className="w-full h-14 px-4 rounded-xl bg-subtle/60 border border-line font-mono text-2xl font-bold tracking-[0.4em] text-center text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand"
+                  autoFocus
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={loading || otpCode.length !== 6}
+                className="w-full h-12 rounded-xl bg-brand hover:bg-brand-hover text-white text-base font-semibold transition-colors disabled:opacity-50"
+              >
+                {loading ? 'Verificando y creando cuenta…' : 'Confirmar y activar cuenta'}
+              </button>
+
+              <div className="flex items-center justify-between gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRegisterStep('form');
+                    resetMessages();
+                  }}
+                  className="text-sm font-semibold text-muted hover:text-ink flex items-center gap-1"
+                >
+                  <ArrowLeft className="w-4 h-4" />
+                  Corregir datos
+                </button>
+                <button
+                  type="button"
+                  disabled={resendCooldown > 0 || loading}
+                  onClick={async () => {
+                    resetMessages();
+                    setLoading(true);
+                    try {
+                      await sendVerificationOtp();
+                    } finally {
+                      setLoading(false);
+                    }
+                  }}
+                  className="text-sm font-semibold text-brand hover:underline disabled:opacity-50"
+                >
+                  {resendCooldown > 0 ? `Reenviar en ${resendCooldown}s` : 'Reenviar código'}
+                </button>
+              </div>
             </form>
           )}
 

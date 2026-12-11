@@ -1,10 +1,15 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { X, Car, CheckCircle2, AlertCircle, Package } from 'lucide-react';
 import RealisticVehicleSVG from '../Branding/RealisticVehicleSVG';
 import { useAuth } from '../../context/AuthContext';
 import { supabase } from '../../lib/supabase';
+import { useMapStore } from '../../store/useMapStore';
+import {
+  VEHICLE_MODELS_CATALOG,
+  VehicleModelPreset,
+} from '../../lib/vehicles/catalog';
 
 interface VehicleDesignerModalProps {
   isOpen: boolean;
@@ -12,13 +17,14 @@ interface VehicleDesignerModalProps {
   onSaved?: () => void;
 }
 
-const VEHICLE_CATALOG = [
-  { type: 'MOTOTAXI', label: 'Mototaxi Torito', seats: 3, cargoKg: 35, example: 'Bajaj Torito 4T' },
-  { type: 'SEDAN', label: 'Auto Sedán / Colectivo', seats: 4, cargoKg: 50, example: 'Toyota Yaris' },
-  { type: 'STATION_WAGON', label: 'Station Wagon (Parrilla)', seats: 4, cargoKg: 120, example: 'Toyota Probox' },
-  { type: 'MINIVAN', label: 'Miniván Colectivo', seats: 6, cargoKg: 90, example: 'Toyota Avanza' },
-  { type: 'COMBI', label: 'Combi Interdistrital', seats: 14, cargoKg: 150, example: 'Toyota HiAce' },
-];
+const FILTER_TABS = [
+  { id: 'ALL', label: 'Todos (12)' },
+  { id: 'MOTOTAXI', label: 'Mototaxi' },
+  { id: 'SEDAN', label: 'Autos' },
+  { id: 'SUV', label: 'SUV / 4x4' },
+  { id: 'MINIVAN', label: 'Miniván' },
+  { id: 'BUS', label: 'Combi / Bus' },
+] as const;
 
 export default function VehicleDesignerModal({
   isOpen,
@@ -26,36 +32,49 @@ export default function VehicleDesignerModal({
   onSaved,
 }: VehicleDesignerModalProps) {
   const { user } = useAuth();
+  const activeProvince = useMapStore((s) => s.activeProvince);
 
-  const [vehicleType, setVehicleType] = useState('SEDAN');
+  const [filter, setFilter] = useState<string>('ALL');
+  const [selectedPreset, setSelectedPreset] = useState<VehicleModelPreset>(
+    VEHICLE_MODELS_CATALOG[2] // Sedán Colectivo por defecto
+  );
   const [plate, setPlate] = useState('');
-  const [brandModel, setBrandModel] = useState('Toyota Yaris');
+  const [brandModel, setBrandModel] = useState(VEHICLE_MODELS_CATALOG[2].exampleModel);
   const [roofRack, setRoofRack] = useState(false);
-  const [maxCargoKg, setMaxCargoKg] = useState(50);
+  const [maxCargoKg, setMaxCargoKg] = useState(VEHICLE_MODELS_CATALOG[2].maxCargoKg);
 
   const [saving, setSaving] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
+  const filteredModels = useMemo(() => {
+    if (filter === 'ALL') return VEHICLE_MODELS_CATALOG;
+    if (filter === 'SEDAN') {
+      return VEHICLE_MODELS_CATALOG.filter(
+        (m) => m.category === 'SEDAN' || m.category === 'STATION_WAGON'
+      );
+    }
+    if (filter === 'BUS') {
+      return VEHICLE_MODELS_CATALOG.filter(
+        (m) => m.category === 'COMBI' || m.category === 'BUS'
+      );
+    }
+    return VEHICLE_MODELS_CATALOG.filter((m) => m.category === filter);
+  }, [filter]);
+
   if (!isOpen) return null;
 
-  const selectedCatalog =
-    VEHICLE_CATALOG.find((c) => c.type === vehicleType) || VEHICLE_CATALOG[1];
-
-  const handleSelectType = (type: string) => {
-    setVehicleType(type);
-    const cat = VEHICLE_CATALOG.find((c) => c.type === type);
-    if (cat) {
-      setBrandModel(cat.example);
-      setMaxCargoKg(cat.cargoKg);
-      setRoofRack(type === 'STATION_WAGON');
-    }
+  const handleSelectPreset = (preset: VehicleModelPreset) => {
+    setSelectedPreset(preset);
+    setBrandModel(preset.exampleModel);
+    setMaxCargoKg(preset.maxCargoKg);
+    setRoofRack(preset.defaultRoofRack);
   };
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     setFeedback(null);
     if (!plate.trim()) {
-      setFeedback({ type: 'err', text: 'Ingresa la placa de tu vehículo (ej. B1A-789).' });
+      setFeedback({ type: 'err', text: 'Ingresa la placa oficial de tu vehículo (ej. B1A-789).' });
       return;
     }
     if (!user?.id) {
@@ -65,14 +84,17 @@ export default function VehicleDesignerModal({
 
     setSaving(true);
     try {
+      const seatLayout = selectedPreset.buildSeats();
       const payload = {
         owner_id: user.id,
         plate: plate.trim().toUpperCase(),
-        brand_model: brandModel.trim() || selectedCatalog.example,
-        vehicle_type: vehicleType === 'STATION_WAGON' || vehicleType === 'MOTOTAXI' ? 'SEDAN' : vehicleType,
-        capacity: selectedCatalog.seats,
+        brand_model: brandModel.trim() || selectedPreset.exampleModel,
+        vehicle_type: selectedPreset.dbType,
+        seat_layout: seatLayout,
+        capacity: selectedPreset.passengers,
         roof_rack: roofRack,
         max_cargo_kg: maxCargoKg,
+        ubigeo_prov: activeProvince.ubigeo,
         status: 'DISPONIBLE',
       };
 
@@ -83,7 +105,10 @@ export default function VehicleDesignerModal({
       if (error) {
         setFeedback({ type: 'err', text: error.message });
       } else {
-        setFeedback({ type: 'ok', text: 'Vehículo guardado correctamente en tu perfil.' });
+        setFeedback({
+          type: 'ok',
+          text: `Unidad ${payload.plate} (${selectedPreset.label}) registrada en ${activeProvince.name}.`,
+        });
         onSaved?.();
       }
     } catch (err: any) {
@@ -99,7 +124,7 @@ export default function VehicleDesignerModal({
       onClick={onClose}
     >
       <div
-        className="w-full sm:max-w-2xl bg-surface text-ink rounded-t-2xl sm:rounded-2xl border border-line shadow-2xl flex flex-col max-h-[92dvh] overflow-hidden"
+        className="w-full sm:max-w-3xl bg-surface text-ink rounded-t-2xl sm:rounded-2xl border border-line shadow-2xl flex flex-col max-h-[92dvh] overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Cabecera */}
@@ -109,9 +134,9 @@ export default function VehicleDesignerModal({
               <Car className="w-5 h-5" />
             </div>
             <div>
-              <h2 className="text-lg font-bold text-ink">Configurar mi vehículo</h2>
+              <h2 className="text-lg font-bold text-ink">Catálogo de Vehículos Digitales</h2>
               <p className="text-sm text-muted">
-                Elige la categoría real de tu unidad para la cabina en vivo
+                12 modelos reales del parque automotor peruano con cabina interactiva
               </p>
             </div>
           </div>
@@ -144,40 +169,67 @@ export default function VehicleDesignerModal({
             </div>
           )}
 
-          {/* Categoría de vehículo */}
-          <div className="space-y-2.5">
-            <label className="block text-sm font-bold text-ink">Tipo de unidad</label>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-              {VEHICLE_CATALOG.map((cat) => {
-                const active = vehicleType === cat.type;
-                return (
-                  <button
-                    key={cat.type}
-                    type="button"
-                    onClick={() => handleSelectType(cat.type)}
-                    className={`text-left px-4 py-3.5 rounded-xl border transition-colors ${
-                      active
-                        ? 'bg-brand/10 border-brand text-ink'
-                        : 'bg-surface border-line hover:bg-subtle'
-                    }`}
-                  >
-                    <div className="text-sm font-bold text-ink">{cat.label}</div>
-                    <div className="text-[13px] text-muted mt-0.5">
-                      {cat.seats} pasajeros · hasta {cat.cargoKg} kg
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
+          {/* Filtros de categoría */}
+          <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-1">
+            {FILTER_TABS.map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => setFilter(t.id)}
+                className={`h-10 px-4 rounded-xl border text-sm font-semibold whitespace-nowrap transition-colors ${
+                  filter === t.id
+                    ? 'bg-brand text-white border-brand'
+                    : 'bg-subtle text-ink border-line hover:bg-canvas'
+                }`}
+              >
+                {t.label}
+              </button>
+            ))}
           </div>
 
-          {/* Vista previa + campos */}
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-5 items-center">
+          {/* Grid de 12 modelos */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+            {filteredModels.map((preset) => {
+              const active = selectedPreset.id === preset.id;
+              return (
+                <button
+                  key={preset.id}
+                  type="button"
+                  onClick={() => handleSelectPreset(preset)}
+                  className={`text-left p-3.5 rounded-xl border transition-colors ${
+                    active
+                      ? 'bg-brand/10 border-brand text-ink'
+                      : 'bg-surface border-line hover:bg-subtle'
+                  }`}
+                >
+                  <div className="text-sm font-bold text-ink">{preset.label}</div>
+                  <div className="text-xs text-muted mt-1">{preset.useCase}</div>
+                  <div className="mt-2 flex items-center gap-2 font-mono text-xs text-brand font-semibold">
+                    <span>{preset.passengers} asientos</span>
+                    <span>·</span>
+                    <span>{preset.maxCargoKg} kg</span>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Vista previa SVG + datos de la unidad */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-5 items-center pt-2 border-t border-line">
             <div className="p-5 rounded-2xl bg-subtle/50 border border-line flex flex-col items-center justify-center">
-              <div className="w-full max-w-[200px]">
-                <RealisticVehicleSVG category={vehicleType} plate={plate || 'B1A-789'} seats={[]} />
+              <div className="w-full max-w-[210px]">
+                <RealisticVehicleSVG
+                  category={selectedPreset.category}
+                  plate={plate || 'B1A-789'}
+                  seats={selectedPreset.buildSeats().slice(0, 15)}
+                />
               </div>
-              <div className="mt-3 text-sm font-semibold text-ink">{selectedCatalog.label}</div>
+              <div className="mt-3 text-sm font-bold text-ink text-center">
+                {selectedPreset.label}
+              </div>
+              <div className="text-xs text-muted mt-0.5 text-center">
+                {selectedPreset.passengers} pasajeros · Máx. {maxCargoKg} kg de carga
+              </div>
             </div>
 
             <div className="space-y-4">
@@ -194,7 +246,7 @@ export default function VehicleDesignerModal({
               </div>
 
               <div className="space-y-1.5">
-                <label className="block text-sm font-semibold text-ink">Marca y modelo</label>
+                <label className="block text-sm font-semibold text-ink">Marca y modelo exacto</label>
                 <input
                   type="text"
                   required
@@ -208,12 +260,12 @@ export default function VehicleDesignerModal({
               <div className="space-y-1.5">
                 <label className="block text-sm font-semibold text-ink flex items-center gap-1.5">
                   <Package className="w-4 h-4 text-amberway" />
-                  Capacidad de carga (kg)
+                  Capacidad de carga / maletera (kg)
                 </label>
                 <input
                   type="number"
                   min={10}
-                  max={500}
+                  max={1500}
                   value={maxCargoKg}
                   onChange={(e) => setMaxCargoKg(Number(e.target.value))}
                   className="w-full h-12 px-4 rounded-xl bg-subtle/60 border border-line font-mono text-base text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand"
@@ -221,7 +273,7 @@ export default function VehicleDesignerModal({
               </div>
 
               <label className="flex items-center justify-between px-4 py-3 rounded-xl bg-subtle/50 border border-line cursor-pointer">
-                <span className="text-sm font-medium text-ink">Cuenta con parrilla en techo</span>
+                <span className="text-sm font-medium text-ink">Cuenta con parrilla / tolva de carga</span>
                 <input
                   type="checkbox"
                   checked={roofRack}
@@ -237,7 +289,7 @@ export default function VehicleDesignerModal({
             disabled={saving}
             className="w-full h-12 rounded-xl bg-brand hover:bg-brand-hover text-white text-base font-semibold transition-colors disabled:opacity-60"
           >
-            {saving ? 'Guardando unidad…' : 'Guardar configuración del vehículo'}
+            {saving ? 'Guardando unidad…' : 'Guardar y activar mi vehículo'}
           </button>
         </form>
       </div>

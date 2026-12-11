@@ -314,6 +314,41 @@ export function initializeSockets(io: SocketIOServer): void {
       }
     );
 
+    // Señal en vivo "Estoy esperando aquí" / "Me bajo aquí" en la provincia activa
+    socket.on(
+      'passenger_waiting_alert',
+      (data: { lat: number; lng: number; passengerName: string; note?: string }) => {
+        if (!authUserId || isNaN(data.lat) || isNaN(data.lng)) return;
+        const ubigeo = socket.data.ubigeo || '1502';
+        io.to(`province_${ubigeo}`).emit('passenger_waiting_signal', {
+          userId: authUserId,
+          passengerName: data.passengerName || 'Pasajero',
+          lat: data.lat,
+          lng: data.lng,
+          note: data.note || 'Esperando transporte aquí',
+          ubigeo,
+          timestamp: new Date().toISOString(),
+        });
+      }
+    );
+
+    socket.on(
+      'passenger_dropoff_alert',
+      (data: { lat: number; lng: number; passengerName: string; landmark?: string }) => {
+        if (!authUserId || isNaN(data.lat) || isNaN(data.lng)) return;
+        const ubigeo = socket.data.ubigeo || '1502';
+        io.to(`province_${ubigeo}`).emit('passenger_dropoff_signal', {
+          userId: authUserId,
+          passengerName: data.passengerName || 'Pasajero',
+          lat: data.lat,
+          lng: data.lng,
+          landmark: data.landmark || 'Me bajo aquí',
+          ubigeo,
+          timestamp: new Date().toISOString(),
+        });
+      }
+    );
+
     // Mensajería en sala grupal (autenticada)
     socket.on('send_group_message', (data: { groupId: string; message: any }) => {
       if (!authUserId || !data.groupId || !data.message) return;
