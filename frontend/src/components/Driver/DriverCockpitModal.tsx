@@ -7,11 +7,14 @@ import {
   Users,
   Volume2,
   Sliders,
-  CheckCircle2,
   Radio,
   Package,
+  MessageSquare,
+  Send,
 } from 'lucide-react';
 import RealisticVehicleSVG from '../Branding/RealisticVehicleSVG';
+import { getVehiclePresetById } from '../../lib/vehicles/catalog';
+import { toast } from '../../store/useToastStore';
 
 interface Seat {
   id: string;
@@ -29,67 +32,31 @@ interface DriverCockpitModalProps {
   vehiclePlate?: string;
   vehicleModel?: string;
   vehicleType?: string;
+  presetId?: string;
+  bodyColor?: string;
+  photoUrl?: string;
   vehicleId?: string;
+  initialStatus?: string;
+  initialStatusNote?: string;
   initialSeats?: Seat[];
   hasRegisteredVehicle?: boolean;
   onOpenDesigner?: () => void;
-  onUpdateStatus?: (status: string, note: string) => void;
+  onUpdateStatus?: (status: 'DISPONIBLE' | 'EN_RUTA' | 'LLENO' | 'FUERA_SERVICIO', note: string, cargoStatus?: string) => void;
   onUpdateSeats?: (layout: Seat[]) => void;
-  onSendMessage?: (msg: string) => void;
 }
 
-const buildSeatsForType = (type?: string): Seat[] => {
-  const norm = (type || 'SEDAN').toUpperCase();
-  if (norm.includes('MOTO')) {
-    return [
-      { id: 'drv', label: 'Chofer', type: 'driver', status: 'occupied', x: 50, y: 20 },
-      { id: 'p1', label: 'Asiento 1', type: 'passenger', status: 'free', x: 25, y: 70 },
-      { id: 'p2', label: 'Asiento 2', type: 'passenger', status: 'free', x: 50, y: 70 },
-      { id: 'p3', label: 'Asiento 3', type: 'passenger', status: 'free', x: 75, y: 70 },
-    ];
-  }
-  if (norm.includes('MINIVAN')) {
-    return [
-      { id: 'drv', label: 'Chofer', type: 'driver', status: 'occupied', x: 25, y: 18 },
-      { id: 'cop', label: 'Copiloto', type: 'passenger', status: 'free', x: 75, y: 18 },
-      { id: 'p2', label: 'Fila 2 · Izq', type: 'passenger', status: 'free', x: 25, y: 48 },
-      { id: 'p3', label: 'Fila 2 · Der', type: 'passenger', status: 'free', x: 75, y: 48 },
-      { id: 'p4', label: 'Fila 3 · Izq', type: 'passenger', status: 'free', x: 20, y: 78 },
-      { id: 'p5', label: 'Fila 3 · Cen', type: 'passenger', status: 'free', x: 50, y: 78 },
-      { id: 'p6', label: 'Fila 3 · Der', type: 'passenger', status: 'free', x: 80, y: 78 },
-    ];
-  }
-  if (norm.includes('COMBI')) {
-    const seats: Seat[] = [
-      { id: 'drv', label: 'Chofer', type: 'driver', status: 'occupied', x: 25, y: 12 },
-      { id: 'cop', label: 'Copiloto', type: 'passenger', status: 'free', x: 75, y: 12 },
-    ];
-    for (let i = 1; i <= 12; i++) {
-      seats.push({
-        id: `c${i}`,
-        label: `Asiento ${i}`,
-        type: 'passenger',
-        status: 'free',
-        x: ((i - 1) % 3) * 30 + 20,
-        y: Math.floor((i - 1) / 3) * 20 + 30,
-      });
-    }
-    return seats;
-  }
-  return [
-    { id: 'drv', label: 'Chofer', type: 'driver', status: 'occupied', x: 25, y: 24 },
-    { id: 'cop', label: 'Copiloto', type: 'passenger', status: 'free', x: 75, y: 24 },
-    { id: 'p1', label: 'Atrás Izq', type: 'passenger', status: 'free', x: 20, y: 70 },
-    { id: 'p2', label: 'Atrás Cen', type: 'passenger', status: 'free', x: 50, y: 70 },
-    { id: 'p3', label: 'Atrás Der', type: 'passenger', status: 'free', x: 80, y: 70 },
-  ];
-};
-
 const OPERATIONAL_STATES = [
-  { id: 'DISPONIBLE', label: 'Disponible' },
-  { id: 'EN_RUTA', label: 'En ruta' },
-  { id: 'LLENO', label: 'Unidad llena' },
-  { id: 'FUERA_SERVICIO', label: 'En pausa' },
+  { id: 'DISPONIBLE' as const, label: 'Disponible' },
+  { id: 'EN_RUTA' as const, label: 'En ruta' },
+  { id: 'LLENO' as const, label: 'Unidad llena' },
+  { id: 'FUERA_SERVICIO' as const, label: 'En pausa' },
+];
+
+const QUICK_DRIVER_NOTES = [
+  'Saliendo ahora',
+  'Faltan 2 pasajeros',
+  'Rumbo a la UNAB',
+  'Acepto Yape / Plin',
 ];
 
 export default function DriverCockpitModal({
@@ -97,37 +64,52 @@ export default function DriverCockpitModal({
   onClose,
   driverName = 'Conductor',
   vehiclePlate = 'Sin placa',
-  vehicleModel = 'Unidad estándar',
+  vehicleModel = 'Unidad configurada',
   vehicleType = 'SEDAN',
+  presetId,
+  bodyColor = '#0D7A5F',
+  photoUrl,
+  initialStatus = 'DISPONIBLE',
+  initialStatusNote = '',
   initialSeats,
   onOpenDesigner,
   onUpdateStatus,
   onUpdateSeats,
 }: DriverCockpitModalProps) {
+  const preset = presetId ? getVehiclePresetById(presetId) : null;
+  const resolvedCategory = preset?.category || vehicleType || 'SEDAN';
+
   const [seats, setSeats] = useState<Seat[]>(() =>
-    initialSeats && initialSeats.length > 0 ? initialSeats : buildSeatsForType(vehicleType)
+    initialSeats && initialSeats.length > 0
+      ? initialSeats
+      : preset
+      ? preset.buildSeats()
+      : []
   );
-  const [status, setStatus] = useState('DISPONIBLE');
+  const [status, setStatus] = useState<'DISPONIBLE' | 'EN_RUTA' | 'LLENO' | 'FUERA_SERVICIO'>(
+    (initialStatus as any) || 'DISPONIBLE'
+  );
+  const [statusNote, setStatusNote] = useState(initialStatusNote || '');
   const [cargoLevel, setCargoLevel] = useState<'VACIO' | 'MEDIO' | 'LLENO'>('VACIO');
   const [voiceEnabled, setVoiceEnabled] = useState(true);
-  const [toast, setToast] = useState<string | null>(null);
 
   useEffect(() => {
+    if (!isOpen) return;
     if (initialSeats && initialSeats.length > 0) {
       setSeats(initialSeats);
-    } else {
-      setSeats(buildSeatsForType(vehicleType));
+    } else if (preset) {
+      setSeats(preset.buildSeats());
     }
-  }, [initialSeats, vehicleType]);
+    if (initialStatus) setStatus(initialStatus as any);
+    if (initialStatusNote !== undefined) setStatusNote(initialStatusNote);
+  }, [isOpen, initialSeats, initialStatus, initialStatusNote, preset]);
 
   if (!isOpen) return null;
 
   const passengerSeats = seats.filter((s) => s.type === 'passenger');
   const freeSeatsCount = passengerSeats.filter((s) => s.status === 'free').length;
 
-  const notify = (text: string) => {
-    setToast(text);
-    setTimeout(() => setToast(null), 2200);
+  const speak = (text: string) => {
     if (voiceEnabled && typeof window !== 'undefined' && 'speechSynthesis' in window) {
       window.speechSynthesis.cancel();
       const utter = new SpeechSynthesisUtterance(text);
@@ -137,20 +119,51 @@ export default function DriverCockpitModal({
     }
   };
 
+  const commitSeats = (updated: Seat[]) => {
+    setSeats(updated);
+    onUpdateSeats?.(updated);
+    const freeNow = updated.filter((s) => s.type === 'passenger' && s.status === 'free').length;
+    if (freeNow === 0 && passengerSeats.length > 0 && status !== 'LLENO') {
+      setStatus('LLENO');
+      onUpdateStatus?.('LLENO', statusNote, cargoLevel);
+    } else if (freeNow > 0 && status === 'LLENO') {
+      setStatus('DISPONIBLE');
+      onUpdateStatus?.('DISPONIBLE', statusNote, cargoLevel);
+    }
+  };
+
   const toggleSeat = (seatId: string) => {
     const updated: Seat[] = seats.map((s) => {
       if (s.id !== seatId || s.type === 'driver') return s;
       const nextStatus: 'free' | 'occupied' = s.status === 'free' ? 'occupied' : 'free';
       return { ...s, status: nextStatus };
     });
-    setSeats(updated);
-    onUpdateSeats?.(updated);
+    commitSeats(updated);
   };
 
-  const handleStatusChange = (nextStatus: string) => {
+  const setAllSeats = (targetStatus: 'free' | 'occupied') => {
+    const updated: Seat[] = seats.map((s) =>
+      s.type === 'driver' ? s : { ...s, status: targetStatus }
+    );
+    commitSeats(updated);
+    toast.success(
+      targetStatus === 'free' ? 'Cabina vaciada' : 'Unidad marcada llena',
+      'Actualizado en vivo para los pasajeros.'
+    );
+  };
+
+  const handleStatusChange = (nextStatus: 'DISPONIBLE' | 'EN_RUTA' | 'LLENO' | 'FUERA_SERVICIO') => {
     setStatus(nextStatus);
-    onUpdateStatus?.(nextStatus, `${freeSeatsCount} asientos libres · Maletera ${cargoLevel}`);
-    notify(`Estado actualizado: ${nextStatus.replace('_', ' ')}`);
+    onUpdateStatus?.(nextStatus, statusNote, cargoLevel);
+    toast.success('Estado actualizado', `Tu unidad ahora figura como ${nextStatus.replace('_', ' ')}.`);
+    speak(`Estado actualizado a ${nextStatus.replace('_', ' ')}`);
+  };
+
+  const handlePublishNote = (noteText: string) => {
+    const clean = noteText.trim();
+    setStatusNote(clean);
+    onUpdateStatus?.(status, clean, cargoLevel);
+    toast.success('Aviso publicado en tu avatar', clean || 'Aviso limpiado.');
   };
 
   return (
@@ -165,9 +178,17 @@ export default function DriverCockpitModal({
         {/* Cabecera */}
         <div className="px-6 py-5 border-b border-line flex items-center justify-between gap-4">
           <div className="flex items-center gap-3.5 min-w-0">
-            <div className="w-11 h-11 rounded-xl bg-brand/10 border border-brand/30 text-brand flex items-center justify-center shrink-0">
-              <Car className="w-5 h-5" />
-            </div>
+            {photoUrl ? (
+              <img
+                src={photoUrl}
+                alt={vehiclePlate}
+                className="w-12 h-12 rounded-xl object-cover border border-line shrink-0"
+              />
+            ) : (
+              <div className="w-11 h-11 rounded-xl bg-brand/10 border border-brand/30 text-brand flex items-center justify-center shrink-0">
+                <Car className="w-5 h-5" />
+              </div>
+            )}
             <div className="min-w-0">
               <h2 className="text-lg font-bold text-ink truncate">
                 Cabina en vivo · {vehiclePlate}
@@ -186,7 +207,7 @@ export default function DriverCockpitModal({
                 className="h-11 px-3.5 rounded-xl border border-line bg-subtle hover:bg-canvas text-sm font-semibold text-ink flex items-center gap-1.5"
               >
                 <Sliders className="w-4 h-4" />
-                <span className="hidden sm:inline">Configurar</span>
+                <span className="hidden sm:inline">Editar gemelo</span>
               </button>
             )}
             <button
@@ -202,13 +223,6 @@ export default function DriverCockpitModal({
 
         {/* Contenido */}
         <div className="flex-1 overflow-y-auto px-6 py-5 space-y-6">
-          {toast && (
-            <div className="p-3.5 rounded-xl bg-brand/10 border border-brand/30 text-brand text-sm font-semibold flex items-center gap-2">
-              <CheckCircle2 className="w-5 h-5 shrink-0" />
-              <span>{toast}</span>
-            </div>
-          )}
-
           {/* Resumen rápido */}
           <div className="grid grid-cols-3 gap-3">
             <div className="p-4 rounded-xl bg-subtle/60 border border-line">
@@ -224,7 +238,7 @@ export default function DriverCockpitModal({
               </div>
             </div>
             <div className="p-4 rounded-xl bg-subtle/60 border border-line flex flex-col justify-between">
-              <div className="text-xs font-medium text-muted">Lectura por voz</div>
+              <div className="text-xs font-medium text-muted">Voz en ruta</div>
               <button
                 type="button"
                 onClick={() => setVoiceEnabled(!voiceEnabled)}
@@ -240,11 +254,11 @@ export default function DriverCockpitModal({
             </div>
           </div>
 
-          {/* Estado operativo (botones grandes táctiles) */}
+          {/* Estado operativo diario (1 toque) */}
           <div className="space-y-2.5">
             <h3 className="text-sm font-bold text-ink flex items-center gap-2">
               <Radio className="w-4 h-4 text-brand" />
-              Estado operativo
+              Estado operativo de hoy
             </h3>
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
               {OPERATIONAL_STATES.map((st) => (
@@ -264,14 +278,75 @@ export default function DriverCockpitModal({
             </div>
           </div>
 
-          {/* Plano táctil de asientos + vista del vehículo */}
+          {/* Aviso visible en tu avatar para pasajeros */}
+          <div className="space-y-2.5">
+            <h3 className="text-sm font-bold text-ink flex items-center gap-2">
+              <MessageSquare className="w-4 h-4 text-brand" />
+              Aviso visible en tu avatar (ruta, tarifa o salida)
+            </h3>
+            <div className="flex flex-wrap gap-1.5">
+              {QUICK_DRIVER_NOTES.map((note) => (
+                <button
+                  key={note}
+                  type="button"
+                  onClick={() => handlePublishNote(note)}
+                  className="h-9 px-3 rounded-full bg-subtle hover:bg-brand/10 border border-line text-xs font-semibold text-ink"
+                >
+                  {note}
+                </button>
+              ))}
+            </div>
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                handlePublishNote(statusNote);
+              }}
+              className="flex gap-2"
+            >
+              <input
+                type="text"
+                maxLength={120}
+                value={statusNote}
+                onChange={(e) => setStatusNote(e.target.value)}
+                placeholder="Ej. Saliendo de Plaza de Armas a la UNAB · S/ 2.00"
+                className="flex-1 h-11 px-3.5 rounded-xl bg-subtle/60 border border-line text-sm text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand"
+              />
+              <button
+                type="submit"
+                className="h-11 px-4 rounded-xl bg-brand hover:bg-brand-hover text-white text-sm font-semibold flex items-center gap-1.5 shrink-0"
+              >
+                <Send className="w-4 h-4" />
+                Publicar
+              </button>
+            </form>
+          </div>
+
+          {/* Plano táctil sincronizado con tu gemelo digital */}
           <div className="grid grid-cols-1 md:grid-cols-2 gap-5 items-start">
             <div className="space-y-3">
-              <h3 className="text-sm font-bold text-ink flex items-center gap-2">
-                <Users className="w-4 h-4 text-brand" />
-                Toca cada asiento para actualizar
-              </h3>
-              <div className="grid grid-cols-2 gap-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-sm font-bold text-ink flex items-center gap-2">
+                  <Users className="w-4 h-4 text-brand" />
+                  Control táctil ({passengerSeats.length} asientos)
+                </h3>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setAllSeats('free')}
+                    className="h-8 px-2.5 rounded-lg bg-brand/10 text-brand text-xs font-bold"
+                  >
+                    Vaciar
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAllSeats('occupied')}
+                    className="h-8 px-2.5 rounded-lg bg-subtle border border-line text-ink text-xs font-bold"
+                  >
+                    Llenar
+                  </button>
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-2 max-h-64 overflow-y-auto pr-1">
                 {passengerSeats.map((seat) => {
                   const isFree = seat.status === 'free';
                   return (
@@ -279,19 +354,19 @@ export default function DriverCockpitModal({
                       key={seat.id}
                       type="button"
                       onClick={() => toggleSeat(seat.id)}
-                      className={`h-14 px-3.5 rounded-xl border-2 text-left flex items-center justify-between transition-colors ${
+                      className={`h-12 px-3 rounded-xl border-2 text-left flex items-center justify-between transition-colors ${
                         isFree
                           ? 'bg-brand/10 border-brand text-ink'
                           : 'bg-subtle border-line text-muted'
                       }`}
                     >
-                      <span className="text-sm font-semibold truncate">{seat.label}</span>
+                      <span className="text-xs font-semibold truncate">{seat.label}</span>
                       <span
-                        className={`text-xs font-bold px-2 py-0.5 rounded-md ${
+                        className={`text-[11px] font-bold px-2 py-0.5 rounded-md ${
                           isFree ? 'bg-brand text-white' : 'bg-line text-ink'
                         }`}
                       >
-                        {isFree ? 'Libre' : 'Ocupado'}
+                        {isFree ? 'Libre' : 'Ocup.'}
                       </span>
                     </button>
                   );
@@ -302,20 +377,21 @@ export default function DriverCockpitModal({
             <div className="p-4 rounded-2xl bg-subtle/50 border border-line flex flex-col items-center justify-center space-y-3">
               <div className="w-full max-w-[220px]">
                 <RealisticVehicleSVG
-                  category={vehicleType}
-                  seats={seats}
+                  category={resolvedCategory}
+                  bodyColor={bodyColor}
+                  seats={seats.slice(0, 15)}
                   interactive={true}
                   plate={vehiclePlate}
                   onToggleSeat={toggleSeat}
                 />
               </div>
               <p className="text-xs text-muted text-center">
-                Los pasajeros cercanos ven estos cambios en tiempo real.
+                Gemelo digital sincronizado en tiempo real con tu avatar en el mapa.
               </p>
             </div>
           </div>
 
-          {/* Nivel de maletera / carga */}
+          {/* Nivel de maletera */}
           <div className="space-y-2.5">
             <h3 className="text-sm font-bold text-ink flex items-center gap-2">
               <Package className="w-4 h-4 text-amberway" />
@@ -326,7 +402,10 @@ export default function DriverCockpitModal({
                 <button
                   key={lvl}
                   type="button"
-                  onClick={() => setCargoLevel(lvl)}
+                  onClick={() => {
+                    setCargoLevel(lvl);
+                    onUpdateStatus?.(status, statusNote, lvl);
+                  }}
                   className={`h-11 rounded-xl border text-sm font-semibold transition-colors ${
                     cargoLevel === lvl
                       ? 'bg-amberway text-white border-amberway'

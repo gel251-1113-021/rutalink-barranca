@@ -1,121 +1,91 @@
-import { Router, Request, Response } from 'express';
-import { dbPool as pool } from '../config/db.js';
-import dotenv from 'dotenv';
+import { Router, Response } from 'express';
+import { z } from 'zod';
+import { dbPool } from '../config/db.js';
+import { AuthenticatedRequest, requireAuth } from '../middleware/auth.js';
+import { ProvinceRequest } from '../middleware/province.js';
 import { io } from '../server.js';
-import { requireAuth, AuthenticatedRequest } from '../middleware/auth.js';
-
-dotenv.config();
-
 
 const router = Router();
 
-// GET /api/chat/groups/:groupId (Listar historial de mensajes estilo WhatsApp)
-router.get('/groups/:groupId', async (req: Request, res: Response): Promise<void> => {
-  try {
-    const { groupId } = req.params;
-    const client = await pool.connect();
-    try {
-      const query = `
-        SELECT 
-          id,
-          group_id,
-          sender_id,
-          sender_name,
-          sender_role,
-          message,
-          message_type,
-          created_at
-        FROM public.group_chat_messages
-        WHERE group_id = $1
-        ORDER BY created_at ASC
-        LIMIT 100;
-      `;
-      const result = await client.query(query, [groupId]);
-      res.json({ messages: result.rows });
-    } finally {
-      client.release();
-    }
-  } catch (err) {
-    console.error('[Chat Error]:', err);
-    res.status(500).json({ error: 'Error al consultar mensajes de chat' });
-  }
+const sendMsgSchema = z.object({
+  message: z.string().trim().min(1).max(600),
 });
 
-// POST /api/chat/groups/:groupId (Enviar mensaje grupal en tiempo real - Exclusivo usuarios autenticados)
-router.post('/groups/:groupId', requireAuth, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
-  try {
-    const { groupId } = req.params;
-    const { message, messageType } = req.body;
-    const senderId = req.user?.id;
-    const senderRole = req.user?.role || 'PASAJERO';
-
-    if (!message || !message.trim()) {
-      res.status(400).json({ error: 'El mensaje no puede estar vacío' });
+// GET /api/chat/channel/:channelKey — Historial persistente de un canal provincial o directo
+router.get(
+  '/channel/:channelKey',
+  requireAuth,
+  async (req: AuthenticatedRequest & ProvinceRequest, res: Response): Promise<void> => {
+    const channelKey = String(req.params.channelKey || '').trim().slice(0, 120);
+    if (!channelKey) {
+      res.status(400).json({ error: 'Canal inválido.' });
       return;
     }
 
-    const client = await pool.connect();
     try {
-      // Obtener el nombre del usuario desde public.profiles
-      const profileRes = await client.query('SELECT full_name FROM public.profiles WHERE id = $1', [senderId]);
-      const senderName = profileRes.rows[0]?.full_name || req.user?.email || 'Usuario Verificado';
-
-      const insertQuery = `
-        INSERT INTO public.group_chat_messages (
-          group_id, sender_id, sender_name, sender_role, message, message_type
-        ) VALUES (
-          $1, $2, $3, $4, $5, $6
-        ) RETURNING *;
-      `;
-      const result = await client.query(insertQuery, [
-        groupId,
-        senderId,
-        senderName,
-        senderRole,
-        message.trim(),
-        messageType || 'TEXTO'
-      ]);
-
-      const newMessage = result.rows[0];
-
-      // Emitir en tiempo real a la sala del grupo y al mapa general
-      if (io) {
-        io.to(`group_${groupId}`).emit('group_chat_message', newMessage);
-        io.to('barranca_live_map').emit('group_chat_message', newMessage);
-      }
-
-      res.status(201).json({ message: newMessage });
-    } finally {
-      client.release();
+      const result = await dbPool.query(
+        `
+        SELECT id, ubigeo_prov, channel_key, sender_id, sender_name, sender_role, message, created_at
+        FROM public.provincial_chat_messages
+        WHERE channel_key = $1
+        ORDER BY created_at DESC
+        LIMIT 60;
+        `,
+        [channelKey]
+      );
+      res.json({ channelKey, messages: result.rows.reverse() });
+    } catch (err) {
+      console.error('[Chat Channel GET Error]:', err);
+      res.status(500).json({ error: 'No se pudo cargar el historial del canal.' });
     }
-  } catch (err) {
-    console.error('[Send Chat Error]:', err);
-    res.status(500).json({ error: 'Error al enviar mensaje grupal' });
   }
-});
+);
 
-// DELETE /api/chat/groups/:groupId (Eliminar canal de chat y mensajes)
-router.delete('/groups/:groupId', requireAuth, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
-  try {
-    const { groupId } = req.params;
-    const client = await pool.connect();
+// POST /api/chat/channel/:channelKey — Guarda mensaje en PostgreSQL y emite en tiempo real por Socket.io
+router.post(
+  '/channel/:channelKey',
+  requireAuth,
+  async (req: AuthenticatedRequest & ProvinceRequest, res: Response): Promise<void> => {
+    if (!req.user?.id) {
+      res.status(401).json({ error: 'No autorizado' });
+      return;
+    }
+
+    const channelKey = String(req.params.channelKey || '').trim().slice(0, 120);
+    const parsed = sendMsgSchema.safeParse(req.body);
+    if (!channelKey || !parsed.success) {
+      res.status(400).json({ error: 'Escribe un mensaje válido.' });
+      return;
+    }
+
+    const ubigeo = req.provinceUbigeo || '1502';
+
     try {
-      await client.query('DELETE FROM public.group_chat_messages WHERE group_id = $1;', [groupId]);
-      await client.query('DELETE FROM public.group_members WHERE group_id = $1;', [groupId]);
-      await client.query('DELETE FROM public.groups WHERE id = $1;', [groupId]).catch(() => null);
+      const profRes = await dbPool.query(
+        'SELECT full_name, active_role FROM public.profiles WHERE id = $1 LIMIT 1;',
+        [req.user.id]
+      );
+      const senderName = profRes.rows[0]?.full_name || 'Usuario RutaLink';
+      const senderRole = profRes.rows[0]?.active_role || req.user.role || 'PASAJERO';
 
-      if (io) {
-        io.to(`group_${groupId}`).emit('group_deleted', { groupId });
-      }
+      const inserted = await dbPool.query(
+        `
+        INSERT INTO public.provincial_chat_messages
+          (ubigeo_prov, channel_key, sender_id, sender_name, sender_role, message)
+        VALUES ($1, $2, $3, $4, $5, $6)
+        RETURNING id, ubigeo_prov, channel_key, sender_id, sender_name, sender_role, message, created_at;
+        `,
+        [ubigeo, channelKey, req.user.id, senderName, senderRole, parsed.data.message]
+      );
 
-      res.json({ message: 'Canal de chat eliminado permanentemente', groupId });
-    } finally {
-      client.release();
+      const saved = inserted.rows[0];
+      io.to(`group_${channelKey}`).emit('new_group_message', saved);
+      res.status(201).json({ message: saved });
+    } catch (err) {
+      console.error('[Chat Channel POST Error]:', err);
+      res.status(500).json({ error: 'No se pudo enviar el mensaje.' });
     }
-  } catch (err) {
-    console.error('[Delete Chat Error]:', err);
-    res.status(500).json({ error: 'Error al eliminar canal de chat' });
   }
-});
+);
 
 export default router;

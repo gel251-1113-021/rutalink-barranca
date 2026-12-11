@@ -186,8 +186,9 @@ export default function MapWorkspaceShell() {
   const [activeRidesOpen, setActiveRidesOpen] = useState(false);
   const [adminEnterpriseOpen, setAdminEnterpriseOpen] = useState(false);
 
-  // Avatar en vivo seleccionado en el mapa (WhatsApp, chat interno, pactar, emergencia)
+  // Avatar en vivo seleccionado en el mapa + destinatario directo para chat 1 a 1
   const [selectedLiveUser, setSelectedLiveUser] = useState<LivePresenceItem | null>(null);
+  const [directChatTarget, setDirectChatTarget] = useState<{ userId: string; userName: string } | null>(null);
 
   // Pull-to-refresh táctil desde la franja superior en móviles
   const [pullStartY, setPullStartY] = useState<number | null>(null);
@@ -313,6 +314,16 @@ export default function MapWorkspaceShell() {
           );
           toast.info('Asientos actualizados en vivo', 'Una unidad actualizó su disponibilidad.');
         });
+        sock.on('vehicle_status_changed', (data: { vehicleId: string; status: string; note: string }) => {
+          setVehicles((prev) =>
+            prev.map((v) =>
+              v.id === data.vehicleId ? ({ ...v, status: data.status as any, status_note: data.note } as any) : v
+            )
+          );
+          if (data.note) {
+            toast.info('Aviso de conductor en tu provincia', data.note);
+          }
+        });
       })
       .catch(() => null);
 
@@ -324,6 +335,7 @@ export default function MapWorkspaceShell() {
         currentSock.off('user_presence_removed');
         currentSock.off('live_report_created');
         currentSock.off('cabin_seat_updated');
+        currentSock.off('vehicle_status_changed');
       }
     };
   }, [activeProvince.ubigeo, user?.id]);
@@ -361,15 +373,24 @@ export default function MapWorkspaceShell() {
     }
 
     const startWithCoords = (lat: number, lng: number) => {
+      const seatArr = Array.isArray(myOwnVehicle?.seat_layout) ? myOwnVehicle.seat_layout : [];
+      const passSeats = seatArr.filter((s: any) => s?.type === 'passenger');
+      const freeCount = passSeats.filter((s: any) => s?.status === 'free').length;
+
       sock?.emit('user_start_broadcast', {
         userName: profile?.full_name || 'Usuario',
         role: isDriverRole ? 'CONDUCTOR' : 'PASAJERO',
         ubigeo: activeProvince.ubigeo,
         lat,
         lng,
-        driverStatus: 'DISPONIBLE',
+        driverStatus: (myOwnVehicle?.status as any) || 'DISPONIBLE',
+        driverMessage: (myOwnVehicle as any)?.status_note || '',
+        freeSeats: passSeats.length > 0 ? freeCount : myOwnVehicle?.capacity,
+        totalSeats: passSeats.length > 0 ? passSeats.length : myOwnVehicle?.capacity,
+        vehicleId: myOwnVehicle?.id,
         plate: myOwnVehicle?.plate,
         brandModel: myOwnVehicle?.brand_model,
+        phone: profile?.phone || undefined,
       });
       setIsBroadcastingLive(true);
       toast.success(
@@ -1842,91 +1863,177 @@ export default function MapWorkspaceShell() {
       </nav>
 
       {/* TARJETA INTERACTIVA AL TOCAR UN AVATAR EN VIVO EN EL MAPA */}
-      {selectedLiveUser && (
-        <div className="fixed bottom-24 lg:bottom-6 left-1/2 -translate-x-1/2 z-30 w-[calc(100%-2rem)] max-w-md">
-          <div className="p-4 rounded-2xl bg-surface border border-line shadow-2xl space-y-3">
-            <div className="flex items-start justify-between gap-3">
-              <div>
-                <div className="flex items-center gap-2">
-                  <span
-                    className={`w-2.5 h-2.5 rounded-full ${
-                      selectedLiveUser.role === 'CONDUCTOR' ? 'bg-brand' : 'bg-amberway'
-                    }`}
-                  />
-                  <span className="text-base font-bold text-ink">{selectedLiveUser.userName}</span>
-                </div>
-                <div className="text-sm text-muted mt-0.5">
-                  {selectedLiveUser.role === 'CONDUCTOR'
-                    ? `${selectedLiveUser.brandModel || 'Unidad activa'} · Placa ${selectedLiveUser.plate || '—'}`
-                    : `Pasajero esperando en ${activeProvince.name}`}
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => setSelectedLiveUser(null)}
-                className="w-9 h-9 rounded-lg border border-line flex items-center justify-center text-muted hover:text-ink"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
+      {selectedLiveUser && (() => {
+        const liveFresh =
+          liveUsers.find((u) => u.userId === selectedLiveUser.userId) || selectedLiveUser;
+        const isSelf = Boolean(user?.id && liveFresh.userId === user.id);
+        const isDriverAvatar = liveFresh.role === 'CONDUCTOR';
+        const isFull = liveFresh.driverStatus === 'LLENO' || liveFresh.freeSeats === 0;
 
-            <div className="grid grid-cols-2 gap-2">
-              <button
-                type="button"
-                onClick={() => {
-                  const pc = encodePlusCode(selectedLiveUser.lat, selectedLiveUser.lng);
-                  const text = `Hola ${selectedLiveUser.userName}, te escribo desde RutaLink Perú (${activeProvince.name}, Plus Code ${pc}).`;
-                  window.open(`https://wa.me/?text=${encodeURIComponent(text)}`, '_blank', 'noopener,noreferrer');
-                }}
-                className="h-11 px-3 rounded-xl bg-brand text-white text-xs font-semibold flex items-center justify-center gap-1.5"
-              >
-                <Phone className="w-4 h-4" />
-                WhatsApp
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setSelectedLiveUser(null);
-                  if (isGuest) setAuthModalOpen(true);
-                  else setGroupChatOpen(true);
-                }}
-                className="h-11 px-3 rounded-xl bg-subtle hover:bg-canvas border border-line text-ink text-xs font-semibold flex items-center justify-center gap-1.5"
-              >
-                <MessageSquare className="w-4 h-4 text-brand" />
-                Chat interno
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setSelectedLiveUser(null);
-                  if (isGuest) setAuthModalOpen(true);
-                  else setActiveRidesOpen(true);
-                }}
-                className="h-11 px-3 rounded-xl bg-subtle hover:bg-canvas border border-line text-ink text-xs font-semibold flex items-center justify-center gap-1.5"
-              >
-                <Navigation className="w-4 h-4 text-amberway" />
-                Pactar carrera
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  const pc = encodePlusCode(selectedLiveUser.lat, selectedLiveUser.lng);
-                  const msg = `ALERTA SOS RutaLink · Ubicación: ${activeProvince.name} (${pc}) · Unidad/Usuario: ${selectedLiveUser.userName} ${selectedLiveUser.plate || ''}`;
-                  const sosPhone = profile?.emergency_contact_phone?.replace(/\D/g, '') || '';
-                  const url = sosPhone
-                    ? `https://wa.me/${sosPhone.startsWith('51') ? sosPhone : `51${sosPhone}`}?text=${encodeURIComponent(msg)}`
-                    : `https://wa.me/?text=${encodeURIComponent(msg)}`;
-                  window.open(url, '_blank', 'noopener,noreferrer');
-                }}
-                className="h-11 px-3 rounded-xl bg-red-600 text-white text-xs font-semibold flex items-center justify-center gap-1.5"
-              >
-                <ShieldAlert className="w-4 h-4" />
-                Emergencia
-              </button>
+        return (
+          <div className="fixed bottom-24 lg:bottom-6 left-1/2 -translate-x-1/2 z-30 w-[calc(100%-2rem)] max-w-md">
+            <div className="p-4 rounded-2xl bg-surface border border-line shadow-2xl space-y-3">
+              <div className="flex items-start justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span
+                      className={`w-2.5 h-2.5 rounded-full shrink-0 ${
+                        isDriverAvatar ? 'bg-brand' : 'bg-amberway'
+                      }`}
+                    />
+                    <span className="text-base font-bold text-ink truncate">
+                      {isSelf ? `${liveFresh.userName} (Tú)` : liveFresh.userName}
+                    </span>
+                    {isDriverAvatar && liveFresh.driverStatus && (
+                      <span
+                        className={`text-[11px] font-bold px-2 py-0.5 rounded-md ${
+                          isFull
+                            ? 'bg-red-100 text-red-700 dark:bg-red-950/50 dark:text-red-300'
+                            : 'bg-brand/10 text-brand'
+                        }`}
+                      >
+                        {liveFresh.driverStatus.replace('_', ' ')}
+                      </span>
+                    )}
+                  </div>
+                  <div className="text-sm text-muted mt-0.5">
+                    {isDriverAvatar
+                      ? `${liveFresh.brandModel || 'Unidad activa'} · Placa ${liveFresh.plate || '—'}`
+                      : `Pasajero en vivo · ${activeProvince.name}`}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setSelectedLiveUser(null)}
+                  className="w-9 h-9 rounded-lg border border-line flex items-center justify-center text-muted hover:text-ink shrink-0"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              {/* Estado de asientos y mensaje en vivo del conductor */}
+              {isDriverAvatar && (
+                <div className="space-y-2">
+                  {liveFresh.totalSeats !== undefined && (
+                    <div className="px-3.5 py-2.5 rounded-xl bg-subtle/70 border border-line flex items-center justify-between text-sm">
+                      <span className="font-medium text-muted">Disponibilidad en cabina</span>
+                      <span className={`font-mono font-bold ${isFull ? 'text-red-600' : 'text-brand'}`}>
+                        {liveFresh.freeSeats ?? 0} / {liveFresh.totalSeats} asientos libres
+                      </span>
+                    </div>
+                  )}
+                  {liveFresh.driverMessage && (
+                    <div className="px-3.5 py-2.5 rounded-xl bg-brand/5 border border-brand/25 text-sm text-ink">
+                      <span className="text-xs font-bold text-brand block mb-0.5">Aviso del conductor:</span>
+                      &ldquo;{liveFresh.driverMessage}&rdquo;
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Acciones: si es TU propio avatar, nunca te deja contactarte ni pedirte carrera a ti mismo */}
+              {isSelf ? (
+                <div className="grid grid-cols-2 gap-2">
+                  {isDriverRole && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedLiveUser(null);
+                        setDriverCockpitOpen(true);
+                      }}
+                      className="h-11 px-3 rounded-xl bg-brand text-white text-xs font-semibold flex items-center justify-center gap-1.5"
+                    >
+                      <Car className="w-4 h-4" />
+                      Abrir mi Cabina
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedLiveUser(null);
+                      toggleLiveBroadcast();
+                    }}
+                    className={`h-11 px-3 rounded-xl bg-red-600 text-white text-xs font-semibold flex items-center justify-center gap-1.5 ${
+                      !isDriverRole ? 'col-span-2' : ''
+                    }`}
+                  >
+                    <Radio className="w-4 h-4" />
+                    Detener transmisión
+                  </button>
+                </div>
+              ) : (
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const pc = encodePlusCode(liveFresh.lat, liveFresh.lng);
+                      const text = `Hola ${liveFresh.userName}, te escribo desde RutaLink Perú (${activeProvince.name}, Plus Code ${pc}).`;
+                      const cleanPhone = (liveFresh.phone || '').replace(/\D/g, '');
+                      const waUrl = cleanPhone
+                        ? `https://wa.me/${cleanPhone.startsWith('51') ? cleanPhone : `51${cleanPhone}`}?text=${encodeURIComponent(text)}`
+                        : `https://wa.me/?text=${encodeURIComponent(text)}`;
+                      window.open(waUrl, '_blank', 'noopener,noreferrer');
+                    }}
+                    className="h-11 px-3 rounded-xl bg-brand text-white text-xs font-semibold flex items-center justify-center gap-1.5"
+                  >
+                    <Phone className="w-4 h-4" />
+                    WhatsApp
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedLiveUser(null);
+                      if (isGuest) {
+                        setAuthModalOpen(true);
+                      } else {
+                        setDirectChatTarget({ userId: liveFresh.userId, userName: liveFresh.userName });
+                        setGroupChatOpen(true);
+                      }
+                    }}
+                    className="h-11 px-3 rounded-xl bg-subtle hover:bg-canvas border border-line text-ink text-xs font-semibold flex items-center justify-center gap-1.5"
+                  >
+                    <MessageSquare className="w-4 h-4 text-brand" />
+                    Chat interno
+                  </button>
+                  {isDriverAvatar && (
+                    <button
+                      type="button"
+                      disabled={isFull}
+                      onClick={() => {
+                        setSelectedLiveUser(null);
+                        if (isGuest) setAuthModalOpen(true);
+                        else setActiveRidesOpen(true);
+                      }}
+                      className="h-11 px-3 rounded-xl bg-subtle hover:bg-canvas border border-line text-ink text-xs font-semibold flex items-center justify-center gap-1.5 disabled:opacity-50"
+                    >
+                      <Navigation className="w-4 h-4 text-amberway" />
+                      {isFull ? 'Unidad llena' : 'Pactar carrera'}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const pc = encodePlusCode(liveFresh.lat, liveFresh.lng);
+                      const msg = `ALERTA SOS RutaLink · Ubicación: ${activeProvince.name} (${pc}) · Unidad/Usuario: ${liveFresh.userName} ${liveFresh.plate || ''}`;
+                      const sosPhone = profile?.emergency_contact_phone?.replace(/\D/g, '') || '';
+                      const url = sosPhone
+                        ? `https://wa.me/${sosPhone.startsWith('51') ? sosPhone : `51${sosPhone}`}?text=${encodeURIComponent(msg)}`
+                        : `https://wa.me/?text=${encodeURIComponent(msg)}`;
+                      window.open(url, '_blank', 'noopener,noreferrer');
+                    }}
+                    className={`h-11 px-3 rounded-xl bg-red-600 text-white text-xs font-semibold flex items-center justify-center gap-1.5 ${
+                      !isDriverAvatar ? 'col-span-2' : ''
+                    }`}
+                  >
+                    <ShieldAlert className="w-4 h-4" />
+                    Emergencia
+                  </button>
+                </div>
+              )}
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* 9. MODALES */}
       <ProvinceSwitcherModal
@@ -1955,22 +2062,47 @@ export default function MapWorkspaceShell() {
         isOpen={driverCockpitOpen}
         onClose={() => setDriverCockpitOpen(false)}
         driverName={profile?.full_name || 'Conductor'}
-        vehiclePlate={vehicles.find((v) => v.owner_id === user?.id)?.plate}
-        vehicleModel={vehicles.find((v) => v.owner_id === user?.id)?.brand_model}
-        vehicleType={vehicles.find((v) => v.owner_id === user?.id)?.vehicle_type}
-        vehicleId={vehicles.find((v) => v.owner_id === user?.id)?.id}
-        hasRegisteredVehicle={Boolean(vehicles.find((v) => v.owner_id === user?.id))}
+        vehiclePlate={myOwnVehicle?.plate}
+        vehicleModel={myOwnVehicle?.brand_model}
+        vehicleType={myOwnVehicle?.vehicle_type}
+        presetId={(myOwnVehicle as any)?.preset_id}
+        bodyColor={(myOwnVehicle as any)?.body_color}
+        photoUrl={(myOwnVehicle as any)?.photo_url}
+        vehicleId={myOwnVehicle?.id}
+        initialStatus={myOwnVehicle?.status}
+        initialStatusNote={(myOwnVehicle as any)?.status_note}
+        initialSeats={Array.isArray(myOwnVehicle?.seat_layout) ? myOwnVehicle.seat_layout : undefined}
+        hasRegisteredVehicle={Boolean(myOwnVehicle)}
         onOpenDesigner={() => {
           setDriverCockpitOpen(false);
           setVehicleDesignerOpen(true);
         }}
+        onUpdateStatus={(status, note, cargoStatus) => {
+          if (myOwnVehicle?.id) {
+            getRealtimeSocket()?.emit('driver_publish_status', {
+              vehicleId: myOwnVehicle.id,
+              status,
+              note,
+              cargoStatus,
+            });
+            setVehicles((prev) =>
+              prev.map((v) =>
+                v.id === myOwnVehicle.id
+                  ? ({ ...v, status: status as any, status_note: note } as any)
+                  : v
+              )
+            );
+          }
+        }}
         onUpdateSeats={(layout) => {
-          const myVeh = vehicles.find((v) => v.owner_id === user?.id);
-          if (myVeh?.id) {
+          if (myOwnVehicle?.id) {
             getRealtimeSocket()?.emit('toggle_cabin_seat', {
-              vehicleId: myVeh.id,
+              vehicleId: myOwnVehicle.id,
               seatLayout: layout,
             });
+            setVehicles((prev) =>
+              prev.map((v) => (v.id === myOwnVehicle.id ? { ...v, seat_layout: layout } : v))
+            );
           }
         }}
       />
@@ -1981,7 +2113,11 @@ export default function MapWorkspaceShell() {
       />
       <GroupChatModal
         isOpen={groupChatOpen}
-        onClose={() => setGroupChatOpen(false)}
+        onClose={() => {
+          setGroupChatOpen(false);
+          setDirectChatTarget(null);
+        }}
+        directTarget={directChatTarget}
       />
       <ActiveRidesModal
         isOpen={activeRidesOpen}

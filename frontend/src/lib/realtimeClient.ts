@@ -6,6 +6,7 @@ import { supabase } from './supabase';
 const API_URL = process.env.NEXT_PUBLIC_API_URL || 'https://api.rutalink.app';
 
 let socketInstance: Socket | null = null;
+let lastAuthToken: string | undefined = undefined;
 
 export interface LivePresenceItem {
   userId: string;
@@ -15,10 +16,15 @@ export interface LivePresenceItem {
   lat: number;
   lng: number;
   heading?: number;
-  driverStatus?: 'DISPONIBLE' | 'PAUSA';
+  driverStatus?: 'DISPONIBLE' | 'EN_RUTA' | 'LLENO' | 'FUERA_SERVICIO' | 'PAUSA';
+  driverMessage?: string;
+  freeSeats?: number;
+  totalSeats?: number;
+  vehicleId?: string;
   plate?: string;
   brandModel?: string;
   vehicleType?: string;
+  phone?: string;
   lastSeen?: number;
 }
 
@@ -34,15 +40,24 @@ export interface LiveRoadReport {
   created_at: string;
 }
 
+/**
+ * Conecta o reconecta Socket.io automáticamente si el token JWT cambió (invitado -> logueado).
+ */
 export async function connectRealtimeSocket(ubigeo: string): Promise<Socket> {
   const { data } = await supabase.auth.getSession();
   const token = data.session?.access_token;
 
-  if (socketInstance) {
+  if (socketInstance && lastAuthToken === token) {
     socketInstance.emit('join_province', ubigeo);
     return socketInstance;
   }
 
+  if (socketInstance) {
+    socketInstance.disconnect();
+    socketInstance = null;
+  }
+
+  lastAuthToken = token;
   socketInstance = io(API_URL, {
     transports: ['websocket', 'polling'],
     auth: {
@@ -50,8 +65,8 @@ export async function connectRealtimeSocket(ubigeo: string): Promise<Socket> {
       ubigeo,
     },
     reconnection: true,
-    reconnectionAttempts: 10,
-    reconnectionDelay: 2000,
+    reconnectionAttempts: 12,
+    reconnectionDelay: 1800,
   });
 
   return socketInstance;
@@ -66,4 +81,5 @@ export function disconnectRealtimeSocket(): void {
     socketInstance.disconnect();
     socketInstance = null;
   }
+  lastAuthToken = undefined;
 }

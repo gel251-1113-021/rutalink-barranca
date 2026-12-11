@@ -13,10 +13,15 @@ export interface LiveUserPresence {
   lat: number;
   lng: number;
   heading?: number;
-  driverStatus?: 'DISPONIBLE' | 'PAUSA';
+  driverStatus?: 'DISPONIBLE' | 'EN_RUTA' | 'LLENO' | 'FUERA_SERVICIO' | 'PAUSA';
+  driverMessage?: string;
+  freeSeats?: number;
+  totalSeats?: number;
+  vehicleId?: string;
   plate?: string;
   brandModel?: string;
   vehicleType?: string;
+  phone?: string;
   socketId: string;
   lastSeen: number;
 }
@@ -101,10 +106,15 @@ export function initializeSockets(io: SocketIOServer): void {
         lat: number;
         lng: number;
         heading?: number;
-        driverStatus?: 'DISPONIBLE' | 'PAUSA';
+        driverStatus?: 'DISPONIBLE' | 'EN_RUTA' | 'LLENO' | 'FUERA_SERVICIO' | 'PAUSA';
+        driverMessage?: string;
+        freeSeats?: number;
+        totalSeats?: number;
+        vehicleId?: string;
         plate?: string;
         brandModel?: string;
         vehicleType?: string;
+        phone?: string;
       }) => {
         if (!authUserId || isNaN(presence.lat) || isNaN(presence.lng)) return;
         const ubigeo =
@@ -235,9 +245,26 @@ export function initializeSockets(io: SocketIOServer): void {
         );
 
         if (updated.rowCount && updated.rowCount > 0) {
+          const passengerSeats = data.seatLayout.filter((s: any) => s?.type === 'passenger');
+          const freeSeats = passengerSeats.filter((s: any) => s?.status === 'free').length;
+          const totalSeats = passengerSeats.length;
+
+          // Actualizar también la presencia en vivo del conductor para que los avatares reflejen asientos al instante
+          const existing = liveUsersPresence.get(authUserId);
+          if (existing) {
+            existing.freeSeats = freeSeats;
+            existing.totalSeats = totalSeats;
+            existing.driverStatus = freeSeats === 0 && totalSeats > 0 ? 'LLENO' : existing.driverStatus;
+            existing.lastSeen = Date.now();
+            liveUsersPresence.set(authUserId, existing);
+            io.to(`province_${existing.ubigeo}`).emit('user_presence_single_moved', existing);
+          }
+
           io.to(`province_${ubigeo}`).emit('cabin_seat_updated', {
             vehicleId: data.vehicleId,
             seatLayout: data.seatLayout,
+            freeSeats,
+            totalSeats,
             updatedAt: new Date().toISOString(),
           });
         }
@@ -245,6 +272,56 @@ export function initializeSockets(io: SocketIOServer): void {
         console.error('[Socket Seat Toggle Error]:', e);
       }
     });
+
+    // Publicación de estado diario y mensaje del conductor en tiempo real
+    socket.on(
+      'driver_publish_status',
+      async (data: {
+        vehicleId: string;
+        status: 'DISPONIBLE' | 'EN_RUTA' | 'LLENO' | 'FUERA_SERVICIO';
+        note?: string;
+        cargoStatus?: string;
+      }) => {
+        if (!authUserId || !data.vehicleId) return;
+        const ubigeo = socket.data.ubigeo || '1502';
+
+        try {
+          const updated = await dbPool.query(
+            `
+            UPDATE public.vehicles
+            SET status = $1::vehicle_status,
+                status_note = COALESCE($2, status_note),
+                cargo_status = COALESCE($3, cargo_status),
+                updated_at = NOW()
+            WHERE id = $4 AND owner_id = $5
+            RETURNING id;
+            `,
+            [data.status, data.note ?? null, data.cargoStatus ?? null, data.vehicleId, authUserId]
+          );
+
+          if (updated.rowCount && updated.rowCount > 0) {
+            const existing = liveUsersPresence.get(authUserId);
+            if (existing) {
+              existing.driverStatus = data.status;
+              if (data.note !== undefined) existing.driverMessage = data.note;
+              existing.lastSeen = Date.now();
+              liveUsersPresence.set(authUserId, existing);
+              io.to(`province_${existing.ubigeo}`).emit('user_presence_single_moved', existing);
+            }
+
+            io.to(`province_${ubigeo}`).emit('vehicle_status_changed', {
+              vehicleId: data.vehicleId,
+              status: data.status,
+              note: data.note || '',
+              cargoStatus: data.cargoStatus,
+              updatedAt: new Date().toISOString(),
+            });
+          }
+        } catch (e) {
+          console.error('[Socket Driver Status Error]:', e);
+        }
+      }
+    );
 
     // Solicitud de carrera en la provincia activa
     socket.on(
