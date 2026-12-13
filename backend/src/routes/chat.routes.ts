@@ -178,7 +178,7 @@ router.post(
         PushService.sendToUser(recipientId, {
           title: `Mensaje de ${senderName}`,
           body: parsed.data.message.slice(0, 120),
-          url: '/',
+          url: `/?open=chat&peerId=${encodeURIComponent(req.user.id)}&peerName=${encodeURIComponent(senderName)}`,
           tag: `dm-${channelKey}`,
           ubigeo,
         }).catch(() => null);

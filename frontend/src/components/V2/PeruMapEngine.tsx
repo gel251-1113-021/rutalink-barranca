@@ -86,11 +86,11 @@ const SATELLITE_STYLE: maplibregl.StyleSpecification = {
     esri_sat: {
       type: 'raster',
       tiles: [
-        'https://clarity.maptiles.arcgis.com/arcgis/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+        'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
       ],
       tileSize: 256,
       maxzoom: 17,
-      attribution: 'Tiles © Esri Clarity — Maxar, Earthstar Geographics',
+      attribution: 'Tiles © Esri — Maxar, Earthstar Geographics',
     },
   },
   layers: [
@@ -99,8 +99,8 @@ const SATELLITE_STYLE: maplibregl.StyleSpecification = {
       type: 'raster',
       source: 'esri_sat',
       paint: {
-        'raster-contrast': 0.1,
-        'raster-saturation': 0.08,
+        'raster-contrast': 0.08,
+        'raster-saturation': 0.06,
       },
     },
   ],
@@ -112,11 +112,11 @@ const HYBRID_STYLE: maplibregl.StyleSpecification = {
     esri_sat: {
       type: 'raster',
       tiles: [
-        'https://clarity.maptiles.arcgis.com/arcgis/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+        'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
       ],
       tileSize: 256,
       maxzoom: 17,
-      attribution: 'Tiles © Esri Clarity — Maxar, Earthstar Geographics',
+      attribution: 'Tiles © Esri — Maxar, Earthstar Geographics',
     },
     esri_roads: {
       type: 'raster',
@@ -516,17 +516,26 @@ export default function PeruMapEngine({
       });
     }
 
-    // Usuarios transmitiendo GPS en tiempo real (Avatares clicables con acciones rápidas)
+    // Usuarios transmitiendo GPS en tiempo real (Verde = disponible, Rojo = lleno)
     liveUsers.forEach((lu) => {
       if (!Number.isFinite(lu.lat) || !Number.isFinite(lu.lng)) return;
       const isDriver = lu.role === 'CONDUCTOR';
+      const isFull = isDriver && (lu.driverStatus === 'LLENO' || lu.freeSeats === 0);
       const el = document.createElement('button');
       el.type = 'button';
       el.className = isDriver
-        ? 'px-3 py-1.5 rounded-full bg-[#0D7A5F] text-white border-2 border-white shadow-lg text-xs font-bold whitespace-nowrap ring-4 ring-[#0D7A5F]/25 cursor-pointer hover:scale-105 transition-transform'
+        ? isFull
+          ? 'px-3 py-1.5 rounded-full bg-[#DC2626] text-white border-2 border-white shadow-lg text-xs font-bold whitespace-nowrap ring-4 ring-[#DC2626]/25 cursor-pointer hover:scale-105 transition-transform'
+          : 'px-3 py-1.5 rounded-full bg-[#0D7A5F] text-white border-2 border-white shadow-lg text-xs font-bold whitespace-nowrap ring-4 ring-[#0D7A5F]/25 cursor-pointer hover:scale-105 transition-transform'
         : 'px-3 py-1.5 rounded-full bg-[#D97706] text-white border-2 border-white shadow-lg text-xs font-bold whitespace-nowrap ring-4 ring-[#D97706]/25 cursor-pointer hover:scale-105 transition-transform';
+      const seatBadge =
+        isDriver && lu.totalSeats !== undefined
+          ? isFull
+            ? ' · LLENO'
+            : ` · ${lu.freeSeats ?? 0}/${lu.totalSeats}`
+          : '';
       el.textContent = isDriver
-        ? `● ${lu.plate || lu.userName.split(' ')[0]}`
+        ? `● ${lu.plate || lu.userName.split(' ')[0]}${seatBadge}`
         : `● ${lu.userName.split(' ')[0]}`;
       el.onclick = (ev) => {
         ev.stopPropagation();

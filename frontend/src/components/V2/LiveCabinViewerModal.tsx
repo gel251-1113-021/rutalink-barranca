@@ -18,6 +18,11 @@ interface LiveCabinViewerModalProps {
   bodyColor?: string;
   photoUrl?: string;
   cargoStatus?: string;
+  baseFare?: number;
+  expressFare?: number;
+  allowsPets?: boolean;
+  allowsCargo?: boolean;
+  fareNotes?: string;
   seats: Array<{
     id: string;
     label: string;
@@ -25,6 +30,7 @@ interface LiveCabinViewerModalProps {
     status: 'occupied' | 'free';
   }>;
   onStartChat?: () => void;
+  onRequestRide?: () => void;
 }
 
 export default function LiveCabinViewerModal({
@@ -40,8 +46,14 @@ export default function LiveCabinViewerModal({
   bodyColor = '#0D7A5F',
   photoUrl,
   cargoStatus,
+  baseFare,
+  expressFare,
+  allowsPets,
+  allowsCargo,
+  fareNotes,
   seats,
   onStartChat,
+  onRequestRide,
 }: LiveCabinViewerModalProps) {
   if (!isOpen) return null;
 
@@ -129,7 +141,34 @@ export default function LiveCabinViewerModal({
             </div>
           )}
 
-          {/* Gemelo digital solo lectura en tiempo real */}
+          {/* Tarifas configuradas por el conductor */}
+          {(baseFare !== undefined || expressFare !== undefined) && (
+            <div className="p-3.5 rounded-xl bg-subtle/60 border border-line space-y-2">
+              <div className="flex items-center justify-between text-sm">
+                <span className="text-muted">Pasaje por asiento</span>
+                <span className="font-mono font-bold text-ink">S/ {Number(baseFare ?? 3).toFixed(2)}</span>
+              </div>
+              <div className="flex items-center justify-between text-sm">
+                <span className="text-muted">Carrera expreso / privada</span>
+                <span className="font-mono font-bold text-brand">S/ {Number(expressFare ?? 8).toFixed(2)}</span>
+              </div>
+              <div className="flex items-center gap-2 flex-wrap pt-1">
+                {allowsPets && (
+                  <span className="text-xs px-2.5 py-0.5 rounded-full bg-brand/10 text-brand font-semibold">
+                    Acepta mascotas
+                  </span>
+                )}
+                {allowsCargo && (
+                  <span className="text-xs px-2.5 py-0.5 rounded-full bg-amberway/10 text-amberway font-semibold">
+                    Acepta cajas / equipaje
+                  </span>
+                )}
+              </div>
+              {fareNotes && <p className="text-xs text-muted pt-1">{fareNotes}</p>}
+            </div>
+          )}
+
+          {/* Gemelo digital solo lectura en tiempo real (Verde = libre, Rojo = ocupado) */}
           <div className="p-5 rounded-2xl bg-subtle/50 border border-line flex flex-col items-center">
             <div className="w-full max-w-[220px]">
               <RealisticVehicleSVG
@@ -141,30 +180,44 @@ export default function LiveCabinViewerModal({
               />
             </div>
             <div className="mt-4 flex items-center gap-4 text-xs font-semibold">
-              <span className="flex items-center gap-1.5 text-brand">
-                <span className="w-3 h-3 rounded-sm bg-brand inline-block" />
-                Asiento libre
+              <span className="flex items-center gap-1.5 text-[#0D7A5F]">
+                <span className="w-3 h-3 rounded-sm bg-[#0D7A5F] inline-block" />
+                Disponible ({freeCount})
               </span>
-              <span className="flex items-center gap-1.5 text-muted">
-                <span className="w-3 h-3 rounded-sm bg-slate-400 inline-block" />
-                Ocupado
+              <span className="flex items-center gap-1.5 text-red-600">
+                <span className="w-3 h-3 rounded-sm bg-red-600 inline-block" />
+                Ocupado ({passengerSeats.length - freeCount})
               </span>
             </div>
           </div>
 
-          {onStartChat && (
-            <button
-              type="button"
-              onClick={() => {
-                onClose();
-                onStartChat();
-              }}
-              className="w-full h-12 rounded-xl bg-brand hover:bg-brand-hover text-white text-sm font-semibold flex items-center justify-center gap-2"
-            >
-              <MessageSquare className="w-4 h-4" />
-              Escribir al conductor ahora
-            </button>
-          )}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            {onRequestRide && (
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  onRequestRide();
+                }}
+                className="w-full h-12 rounded-xl bg-brand hover:bg-brand-hover text-white text-sm font-semibold"
+              >
+                Reservar asiento / Pedir carrera
+              </button>
+            )}
+            {onStartChat && (
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  onStartChat();
+                }}
+                className="w-full h-12 rounded-xl bg-surface hover:bg-subtle border border-line text-ink text-sm font-semibold flex items-center justify-center gap-2"
+              >
+                <MessageSquare className="w-4 h-4 text-brand" />
+                Chat interno
+              </button>
+            )}
+          </div>
         </div>
       </div>
     </div>

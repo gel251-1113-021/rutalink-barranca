@@ -75,7 +75,7 @@ import ProfileModal from '../ProfileModal';
 import DriverCockpitModal from '../Driver/DriverCockpitModal';
 import VehicleDesignerModal from '../VehicleDesigner/VehicleDesignerModal';
 import GroupChatModal from '../Chat/GroupChatModal';
-import ActiveRidesModal from '../Trips/ActiveRidesModal';
+import ActiveRidesModal, { TargetDriverForRide } from '../Trips/ActiveRidesModal';
 
 const PeruMapEngine = dynamic(() => import('./PeruMapEngine'), {
   ssr: false,
@@ -197,6 +197,9 @@ export default function MapWorkspaceShell() {
   const [selectedStopId, setSelectedStopId] = useState<string | null>(null);
   const [communityGroupsOpen, setCommunityGroupsOpen] = useState(false);
   const [unreadMessagesCount, setUnreadMessagesCount] = useState(0);
+  const [pendingRidesCount, setPendingRidesCount] = useState(0);
+  const [rideTargetDriver, setRideTargetDriver] = useState<TargetDriverForRide | null>(null);
+  const [pushBannerPerm, setPushBannerPerm] = useState<'default' | 'granted' | 'denied' | 'unsupported'>('granted');
 
   // Pull-to-refresh táctil desde la franja superior en móviles
   const [pullStartY, setPullStartY] = useState<number | null>(null);
@@ -229,6 +232,51 @@ export default function MapWorkspaceShell() {
       // ignorar
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Escuchar Deep-Links desde notificaciones Push del dispositivo (?open=rides | ?open=chat)
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    if ('Notification' in window) {
+      setPushBannerPerm(Notification.permission);
+    } else {
+      setPushBannerPerm('unsupported');
+    }
+
+    const handleDeepLinkUrl = (rawUrl: string) => {
+      try {
+        const u = new URL(rawUrl, window.location.origin);
+        const open = u.searchParams.get('open');
+        if (open === 'rides') {
+          setActiveRidesOpen(true);
+          setPendingRidesCount(0);
+        } else if (open === 'chat') {
+          const peerId = u.searchParams.get('peerId');
+          const peerName = u.searchParams.get('peerName');
+          if (peerId && peerName) {
+            setDirectChatTarget({ userId: peerId, userName: peerName });
+          }
+          setGroupChatOpen(true);
+          setUnreadMessagesCount(0);
+        }
+      } catch {
+        // ignorar
+      }
+    };
+
+    if (window.location.search.includes('open=')) {
+      handleDeepLinkUrl(window.location.href);
+    }
+
+    const onSwMessage = (ev: MessageEvent) => {
+      if (ev.data?.type === 'RUTALINK_NOTIFICATION_CLICK' && ev.data?.url) {
+        handleDeepLinkUrl(ev.data.url);
+      }
+    };
+    navigator.serviceWorker?.addEventListener('message', onSwMessage);
+    return () => {
+      navigator.serviceWorker?.removeEventListener('message', onSwMessage);
+    };
   }, []);
 
   // Auto-ocultar aviso de cambio de provincia después de 6 segundos
@@ -344,6 +392,24 @@ export default function MapWorkspaceShell() {
             String(msg?.message || '').slice(0, 90)
           );
         });
+
+        sock.on('ride_request_incoming', (ride: any) => {
+          if (ride?.passenger_id === user?.id) return;
+          setPendingRidesCount((c) => c + 1);
+          playNotificationSound('alert');
+          toast.warning(
+            `Nueva solicitud de ${ride?.passenger_name || 'Pasajero'}`,
+            `${ride?.origin} → ${ride?.destination} · S/ ${Number(ride?.proposed_fare || 0).toFixed(2)}`
+          );
+        });
+
+        sock.on('ride_response_received', (ride: any) => {
+          playNotificationSound('message');
+          toast.success(
+            `Respuesta de ${ride?.driver_name || 'Conductor'}: ${ride?.status}`,
+            ride?.driver_reply || `PIN de abordaje: ${ride?.security_pin || ''}`
+          );
+        });
       })
       .catch(() => null);
 
@@ -357,6 +423,8 @@ export default function MapWorkspaceShell() {
         currentSock.off('cabin_seat_updated');
         currentSock.off('vehicle_status_changed');
         currentSock.off('direct_message_received');
+        currentSock.off('ride_request_incoming');
+        currentSock.off('ride_response_received');
       }
     };
   }, [activeProvince.ubigeo, user?.id]);
@@ -1430,12 +1498,25 @@ export default function MapWorkspaceShell() {
             <div className="space-y-2.5 pt-1">
               <button
                 type="button"
-                onClick={() => (isGuest ? setAuthModalOpen(true) : setActiveRidesOpen(true))}
+                onClick={() => {
+                  if (isGuest) {
+                    setAuthModalOpen(true);
+                  } else {
+                    setRideTargetDriver(null);
+                    setPendingRidesCount(0);
+                    setActiveRidesOpen(true);
+                  }
+                }}
                 className="w-full h-12 px-4 rounded-xl bg-brand hover:bg-brand-hover text-white text-sm font-semibold flex items-center justify-between transition-colors"
               >
                 <span className="flex items-center gap-2.5">
                   <Navigation className="w-4 h-4" />
-                  Solicitar o pactar carrera
+                  {isDriverRole ? 'Bandeja de solicitudes y reservas' : 'Reservar asiento o pedir carrera'}
+                  {pendingRidesCount > 0 && (
+                    <span className="px-2 py-0.5 rounded-full bg-white text-brand text-xs font-bold">
+                      {pendingRidesCount}
+                    </span>
+                  )}
                 </span>
                 <ChevronRight className="w-4 h-4" />
               </button>
@@ -2050,14 +2131,28 @@ export default function MapWorkspaceShell() {
                         type="button"
                         disabled={isFull}
                         onClick={() => {
+                          const matchedV = vehicles.find(
+                            (v) => v.id === liveFresh.vehicleId || v.owner_id === liveFresh.userId
+                          );
                           setSelectedLiveUser(null);
-                          if (isGuest) setAuthModalOpen(true);
-                          else setActiveRidesOpen(true);
+                          if (isGuest) {
+                            setAuthModalOpen(true);
+                          } else {
+                            setRideTargetDriver({
+                              driverId: liveFresh.userId,
+                              driverName: liveFresh.userName,
+                              vehicleId: matchedV?.id || liveFresh.vehicleId,
+                              plate: matchedV?.plate || liveFresh.plate,
+                              baseFare: (matchedV as any)?.base_fare ?? 3,
+                              expressFare: (matchedV as any)?.express_fare ?? 8,
+                            });
+                            setActiveRidesOpen(true);
+                          }
                         }}
                         className="h-11 px-3 rounded-xl bg-subtle hover:bg-canvas border border-line text-ink text-xs font-semibold flex items-center justify-center gap-1.5 disabled:opacity-50"
                       >
                         <Navigation className="w-4 h-4 text-amberway" />
-                        {isFull ? 'Unidad llena' : 'Pactar carrera'}
+                        {isFull ? 'Unidad llena' : 'Reservar / Pactar'}
                       </button>
                     </>
                   )}
@@ -2145,7 +2240,27 @@ export default function MapWorkspaceShell() {
             bodyColor={(matchedVeh as any)?.body_color}
             photoUrl={(matchedVeh as any)?.photo_url}
             cargoStatus={matchedVeh?.cargo_status}
+            baseFare={(matchedVeh as any)?.base_fare}
+            expressFare={(matchedVeh as any)?.express_fare}
+            allowsPets={(matchedVeh as any)?.allows_pets}
+            allowsCargo={(matchedVeh as any)?.allows_cargo}
+            fareNotes={(matchedVeh as any)?.fare_notes}
             seats={Array.isArray(matchedVeh?.seat_layout) ? matchedVeh.seat_layout : []}
+            onRequestRide={() => {
+              if (isGuest) {
+                setAuthModalOpen(true);
+              } else {
+                setRideTargetDriver({
+                  driverId: viewedDriverCabin.userId,
+                  driverName: viewedDriverCabin.userName,
+                  vehicleId: matchedVeh?.id || viewedDriverCabin.vehicleId,
+                  plate: matchedVeh?.plate || viewedDriverCabin.plate,
+                  baseFare: (matchedVeh as any)?.base_fare ?? 3,
+                  expressFare: (matchedVeh as any)?.express_fare ?? 8,
+                });
+                setActiveRidesOpen(true);
+              }
+            }}
             onStartChat={() => {
               if (isGuest) {
                 setAuthModalOpen(true);
@@ -2177,7 +2292,13 @@ export default function MapWorkspaceShell() {
         vehicleId={myOwnVehicle?.id}
         initialStatus={myOwnVehicle?.status}
         initialStatusNote={(myOwnVehicle as any)?.status_note}
+        initialBaseFare={(myOwnVehicle as any)?.base_fare}
+        initialExpressFare={(myOwnVehicle as any)?.express_fare}
+        initialAllowsPets={(myOwnVehicle as any)?.allows_pets}
+        initialAllowsCargo={(myOwnVehicle as any)?.allows_cargo}
+        initialFareNotes={(myOwnVehicle as any)?.fare_notes}
         initialSeats={Array.isArray(myOwnVehicle?.seat_layout) ? myOwnVehicle.seat_layout : undefined}
+        onFaresSaved={() => loadProvincialMobility()}
         hasRegisteredVehicle={Boolean(myOwnVehicle)}
         onOpenDesigner={() => {
           setDriverCockpitOpen(false);
@@ -2227,7 +2348,16 @@ export default function MapWorkspaceShell() {
       />
       <ActiveRidesModal
         isOpen={activeRidesOpen}
-        onClose={() => setActiveRidesOpen(false)}
+        onClose={() => {
+          setActiveRidesOpen(false);
+          setRideTargetDriver(null);
+        }}
+        isDriver={isDriverRole || isAdminOrDispatcher}
+        targetDriver={rideTargetDriver}
+        onOpenDirectChat={(target) => {
+          setDirectChatTarget(target);
+          setGroupChatOpen(true);
+        }}
       />
     </div>
   );

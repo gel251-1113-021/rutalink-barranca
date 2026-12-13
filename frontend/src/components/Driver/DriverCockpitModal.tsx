@@ -11,10 +11,16 @@ import {
   Package,
   MessageSquare,
   Send,
+  RefreshCw,
+  Banknote,
 } from 'lucide-react';
 import RealisticVehicleSVG from '../Branding/RealisticVehicleSVG';
 import { getVehiclePresetById } from '../../lib/vehicles/catalog';
 import { toast } from '../../store/useToastStore';
+import { supabase } from '../../lib/supabase';
+import { useMapStore } from '../../store/useMapStore';
+
+const API_URL = process.env.NEXT_PUBLIC_API_URL || 'https://api.rutalink.app';
 
 interface Seat {
   id: string;
@@ -39,10 +45,16 @@ interface DriverCockpitModalProps {
   initialStatus?: string;
   initialStatusNote?: string;
   initialSeats?: Seat[];
+  initialBaseFare?: number;
+  initialExpressFare?: number;
+  initialAllowsPets?: boolean;
+  initialAllowsCargo?: boolean;
+  initialFareNotes?: string;
   hasRegisteredVehicle?: boolean;
   onOpenDesigner?: () => void;
   onUpdateStatus?: (status: 'DISPONIBLE' | 'EN_RUTA' | 'LLENO' | 'FUERA_SERVICIO', note: string, cargoStatus?: string) => void;
   onUpdateSeats?: (layout: Seat[]) => void;
+  onFaresSaved?: () => void;
 }
 
 const OPERATIONAL_STATES = [
@@ -69,13 +81,21 @@ export default function DriverCockpitModal({
   presetId,
   bodyColor = '#0D7A5F',
   photoUrl,
+  vehicleId,
   initialStatus = 'DISPONIBLE',
   initialStatusNote = '',
   initialSeats,
+  initialBaseFare = 3,
+  initialExpressFare = 8,
+  initialAllowsPets = true,
+  initialAllowsCargo = true,
+  initialFareNotes = '',
   onOpenDesigner,
   onUpdateStatus,
   onUpdateSeats,
+  onFaresSaved,
 }: DriverCockpitModalProps) {
+  const activeProvince = useMapStore((s) => s.activeProvince);
   const preset = presetId ? getVehiclePresetById(presetId) : null;
   const resolvedCategory = preset?.category || vehicleType || 'SEDAN';
 
@@ -93,6 +113,14 @@ export default function DriverCockpitModal({
   const [cargoLevel, setCargoLevel] = useState<'VACIO' | 'MEDIO' | 'LLENO'>('VACIO');
   const [voiceEnabled, setVoiceEnabled] = useState(true);
 
+  // Tarifas configurables por el conductor
+  const [baseFare, setBaseFare] = useState(String(initialBaseFare));
+  const [expressFare, setExpressFare] = useState(String(initialExpressFare));
+  const [allowsPets, setAllowsPets] = useState(initialAllowsPets);
+  const [allowsCargo, setAllowsCargo] = useState(initialAllowsCargo);
+  const [fareNotes, setFareNotes] = useState(initialFareNotes);
+  const [savingFares, setSavingFares] = useState(false);
+
   useEffect(() => {
     if (!isOpen) return;
     if (initialSeats && initialSeats.length > 0) {
@@ -102,7 +130,23 @@ export default function DriverCockpitModal({
     }
     if (initialStatus) setStatus(initialStatus as any);
     if (initialStatusNote !== undefined) setStatusNote(initialStatusNote);
-  }, [isOpen, initialSeats, initialStatus, initialStatusNote, preset]);
+    setBaseFare(String(initialBaseFare ?? 3));
+    setExpressFare(String(initialExpressFare ?? 8));
+    setAllowsPets(initialAllowsPets ?? true);
+    setAllowsCargo(initialAllowsCargo ?? true);
+    setFareNotes(initialFareNotes || '');
+  }, [
+    isOpen,
+    initialSeats,
+    initialStatus,
+    initialStatusNote,
+    initialBaseFare,
+    initialExpressFare,
+    initialAllowsPets,
+    initialAllowsCargo,
+    initialFareNotes,
+    preset,
+  ]);
 
   if (!isOpen) return null;
 
@@ -164,6 +208,41 @@ export default function DriverCockpitModal({
     setStatusNote(clean);
     onUpdateStatus?.(status, clean, cargoLevel);
     toast.success('Aviso publicado en tu avatar', clean || 'Aviso limpiado.');
+  };
+
+  const handleSaveFares = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!vehicleId) return;
+    setSavingFares(true);
+    try {
+      const { data } = await supabase.auth.getSession();
+      const token = data.session?.access_token;
+      if (!token) return;
+      const res = await fetch(`${API_URL}/api/rides/vehicle-fares`, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+          'X-Province-Id': activeProvince.ubigeo,
+        },
+        body: JSON.stringify({
+          vehicleId,
+          base_fare: Math.max(0.5, parseFloat(baseFare) || 3),
+          express_fare: Math.max(1, parseFloat(expressFare) || 8),
+          allows_pets: allowsPets,
+          allows_cargo: allowsCargo,
+          fare_notes: fareNotes.trim(),
+        }),
+      });
+      if (res.ok) {
+        toast.success('Tarifas actualizadas', `Pasaje S/ ${baseFare} · Expreso S/ ${expressFare}.`);
+        onFaresSaved?.();
+      } else {
+        toast.error('No se pudieron guardar las tarifas', 'Revisa los montos e intenta de nuevo.');
+      }
+    } finally {
+      setSavingFares(false);
+    }
   };
 
   return (
@@ -356,22 +435,37 @@ export default function DriverCockpitModal({
                       onClick={() => toggleSeat(seat.id)}
                       className={`h-12 px-3 rounded-xl border-2 text-left flex items-center justify-between transition-colors ${
                         isFree
-                          ? 'bg-brand/10 border-brand text-ink'
-                          : 'bg-subtle border-line text-muted'
+                          ? 'bg-emerald-50 dark:bg-emerald-950/30 border-[#0D7A5F] text-ink'
+                          : 'bg-red-50 dark:bg-red-950/30 border-red-600 text-ink'
                       }`}
                     >
                       <span className="text-xs font-semibold truncate">{seat.label}</span>
                       <span
-                        className={`text-[11px] font-bold px-2 py-0.5 rounded-md ${
-                          isFree ? 'bg-brand text-white' : 'bg-line text-ink'
+                        className={`text-[11px] font-bold px-2 py-0.5 rounded-md text-white ${
+                          isFree ? 'bg-[#0D7A5F]' : 'bg-red-600'
                         }`}
                       >
-                        {isFree ? 'Libre' : 'Ocup.'}
+                        {isFree ? 'Libre' : 'Lleno'}
                       </span>
                     </button>
                   );
                 })}
               </div>
+
+              <button
+                type="button"
+                onClick={() => {
+                  commitSeats(seats);
+                  toast.success(
+                    'Asientos actualizados en vivo',
+                    `${freeSeatsCount} de ${passengerSeats.length} disponibles ahora en el mapa.`
+                  );
+                }}
+                className="w-full h-11 rounded-xl bg-brand hover:bg-brand-hover text-white text-sm font-semibold flex items-center justify-center gap-2"
+              >
+                <RefreshCw className="w-4 h-4" />
+                Actualizar asientos en vivo
+              </button>
             </div>
 
             <div className="p-4 rounded-2xl bg-subtle/50 border border-line flex flex-col items-center justify-center space-y-3">
@@ -390,6 +484,73 @@ export default function DriverCockpitModal({
               </p>
             </div>
           </div>
+
+          {/* Tarifas y condiciones configurables del conductor */}
+          <form onSubmit={handleSaveFares} className="p-4 rounded-2xl bg-subtle/50 border border-line space-y-3">
+            <h3 className="text-sm font-bold text-ink flex items-center gap-2">
+              <Banknote className="w-4 h-4 text-brand" />
+              Mis pasajes y condiciones (visible para pasajeros)
+            </h3>
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-semibold text-muted mb-1">Pasaje por asiento (S/)</label>
+                <input
+                  type="number"
+                  step="0.50"
+                  min="0.50"
+                  value={baseFare}
+                  onChange={(e) => setBaseFare(e.target.value)}
+                  className="w-full h-11 px-3 rounded-xl bg-surface border border-line font-mono text-sm text-ink"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-muted mb-1">Carrera expreso (S/)</label>
+                <input
+                  type="number"
+                  step="0.50"
+                  min="1"
+                  value={expressFare}
+                  onChange={(e) => setExpressFare(e.target.value)}
+                  className="w-full h-11 px-3 rounded-xl bg-surface border border-line font-mono text-sm text-ink"
+                />
+              </div>
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <label className="px-3 py-2.5 rounded-xl bg-surface border border-line flex items-center justify-between text-xs font-semibold text-ink cursor-pointer">
+                <span>Acepto mascotas</span>
+                <input
+                  type="checkbox"
+                  checked={allowsPets}
+                  onChange={(e) => setAllowsPets(e.target.checked)}
+                  className="w-4 h-4 accent-[#0D7A5F]"
+                />
+              </label>
+              <label className="px-3 py-2.5 rounded-xl bg-surface border border-line flex items-center justify-between text-xs font-semibold text-ink cursor-pointer">
+                <span>Acepto cajas/bultos</span>
+                <input
+                  type="checkbox"
+                  checked={allowsCargo}
+                  onChange={(e) => setAllowsCargo(e.target.checked)}
+                  className="w-4 h-4 accent-[#0D7A5F]"
+                />
+              </label>
+            </div>
+            <input
+              type="text"
+              maxLength={140}
+              value={fareNotes}
+              onChange={(e) => setFareNotes(e.target.value)}
+              placeholder="Ej. UNAB S/ 2.00 · Supe S/ 3.00 · Cajas grandes +S/ 2"
+              className="w-full h-11 px-3.5 rounded-xl bg-surface border border-line text-sm text-ink"
+            />
+            <button
+              type="submit"
+              disabled={savingFares}
+              className="w-full h-11 rounded-xl bg-ink hover:opacity-90 text-white text-sm font-semibold disabled:opacity-50"
+            >
+              {savingFares ? 'Guardando tarifas…' : 'Guardar mis pasajes y condiciones'}
+            </button>
+          </form>
 
           {/* Nivel de maletera */}
           <div className="space-y-2.5">

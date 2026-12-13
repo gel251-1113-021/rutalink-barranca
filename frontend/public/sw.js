@@ -1,4 +1,4 @@
-/* Service Worker oficial de RutaLink Perú — Web Push Nativo a Coste Cero */
+/* Service Worker oficial de RutaLink Perú — Web Push Nativo con Sonido, Vibración y Deep-Links */
 
 self.addEventListener('install', () => {
   self.skipWaiting();
@@ -46,6 +46,7 @@ self.addEventListener('notificationclick', (event) => {
       for (const client of windowClients) {
         if ('focus' in client) {
           client.focus();
+          client.postMessage({ type: 'RUTALINK_NOTIFICATION_CLICK', url: targetUrl });
           return;
         }
       }
