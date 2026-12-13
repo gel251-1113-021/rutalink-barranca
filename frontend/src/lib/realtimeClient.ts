@@ -20,6 +20,7 @@ export interface LivePresenceItem {
   driverMessage?: string;
   freeSeats?: number;
   totalSeats?: number;
+  seatLayout?: any[];
   vehicleId?: string;
   plate?: string;
   brandModel?: string;

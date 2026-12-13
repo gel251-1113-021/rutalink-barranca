@@ -74,10 +74,15 @@ export default function ActiveRidesModal({
 
   useEffect(() => {
     if (!isOpen) return;
-    if (initialTab) setTab(initialTab);
-    else if (targetDriver) setTab('new');
-    else if (isDriver) setTab('driver');
-    else setTab('new');
+    if (isDriver) {
+      setTab('driver');
+    } else if (initialTab) {
+      setTab(initialTab);
+    } else if (targetDriver) {
+      setTab('new');
+    } else {
+      setTab('new');
+    }
 
     if (targetDriver) {
       setFare(String(requestType === 'ASIENTO' ? targetDriver.baseFare ?? 3 : targetDriver.expressFare ?? 8));
@@ -259,44 +264,39 @@ export default function ActiveRidesModal({
           </div>
         </div>
 
-        {/* Pestañas */}
+        {/* Pestañas estrictamente delimitadas por rol */}
         <div className="px-6 pt-4">
-          <div className={`grid ${isDriver ? 'grid-cols-3' : 'grid-cols-2'} gap-1 p-1 rounded-xl bg-subtle border border-line`}>
-            <button
-              type="button"
-              onClick={() => setTab('new')}
-              className={`h-11 rounded-lg text-sm font-semibold transition-colors ${
-                tab === 'new' ? 'bg-surface text-ink shadow-sm border border-line' : 'text-muted hover:text-ink'
-              }`}
-            >
-              Pedir / Reservar
-            </button>
-            <button
-              type="button"
-              onClick={() => setTab('passenger')}
-              className={`h-11 rounded-lg text-sm font-semibold transition-colors ${
-                tab === 'passenger' ? 'bg-surface text-ink shadow-sm border border-line' : 'text-muted hover:text-ink'
-              }`}
-            >
-              Mis viajes ({asPassenger.length})
-            </button>
-            {isDriver && (
+          {isDriver ? (
+            <div className="px-4 py-2.5 rounded-xl bg-subtle border border-line text-sm font-semibold text-ink flex items-center justify-between">
+              <span>Bandeja de solicitudes entrantes (Conductor en servicio)</span>
+              {pendingDriverCount > 0 && (
+                <span className="px-2 py-0.5 rounded-full bg-brand text-white text-xs font-bold">
+                  {pendingDriverCount}
+                </span>
+              )}
+            </div>
+          ) : (
+            <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-subtle border border-line">
               <button
                 type="button"
-                onClick={() => setTab('driver')}
-                className={`h-11 rounded-lg text-sm font-semibold transition-colors flex items-center justify-center gap-1.5 ${
-                  tab === 'driver' ? 'bg-surface text-ink shadow-sm border border-line' : 'text-muted hover:text-ink'
+                onClick={() => setTab('new')}
+                className={`h-11 rounded-lg text-sm font-semibold transition-colors ${
+                  tab === 'new' ? 'bg-surface text-ink shadow-sm border border-line' : 'text-muted hover:text-ink'
                 }`}
               >
-                <span>Solicitudes</span>
-                {pendingDriverCount > 0 && (
-                  <span className="px-1.5 py-0.5 rounded-full bg-brand text-white text-xs font-bold">
-                    {pendingDriverCount}
-                  </span>
-                )}
+                Pedir / Reservar
               </button>
-            )}
-          </div>
+              <button
+                type="button"
+                onClick={() => setTab('passenger')}
+                className={`h-11 rounded-lg text-sm font-semibold transition-colors ${
+                  tab === 'passenger' ? 'bg-surface text-ink shadow-sm border border-line' : 'text-muted hover:text-ink'
+                }`}
+              >
+                Mis viajes ({asPassenger.length})
+              </button>
+            </div>
+          )}
         </div>
 
         {/* Cuerpo */}

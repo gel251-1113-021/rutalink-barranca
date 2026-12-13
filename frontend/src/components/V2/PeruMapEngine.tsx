@@ -179,6 +179,8 @@ export default function PeruMapEngine({
   const [mapReady, setMapReady] = useState(false);
 
   const activeProvince = useMapStore((s) => s.activeProvince);
+  const skipNextProvinceFly = useMapStore((s) => s.skipNextProvinceFly);
+  const clearSkipNextProvinceFly = useMapStore((s) => s.clearSkipNextProvinceFly);
   const themeMode = useMapStore((s) => s.themeMode);
   const toolMode = useMapStore((s) => s.toolMode);
   const showProvinceBoundary = useMapStore((s) => s.showProvinceBoundary);
@@ -207,11 +209,31 @@ export default function PeruMapEngine({
       pmtilesProtocolRegistered = true;
     }
 
+    // Restaurar último viewport guardado para que al recargar la página permanezca en la misma ubicación y zoom
+    let initialCenter: [number, number] = activeProvince.center;
+    let initialZoom = 13.5;
+    try {
+      const savedVp = localStorage.getItem('rutalink_last_viewport');
+      if (savedVp) {
+        const parsedVp = JSON.parse(savedVp);
+        if (
+          Number.isFinite(parsedVp?.lng) &&
+          Number.isFinite(parsedVp?.lat) &&
+          Number.isFinite(parsedVp?.zoom)
+        ) {
+          initialCenter = [parsedVp.lng, parsedVp.lat];
+          initialZoom = parsedVp.zoom;
+        }
+      }
+    } catch {
+      // usar centro provincial por defecto
+    }
+
     const map = new maplibregl.Map({
       container: containerRef.current,
       style: getMapStyleForMode(themeMode),
-      center: activeProvince.center,
-      zoom: 13.5,
+      center: initialCenter,
+      zoom: initialZoom,
       maxZoom: 19.5,
       pitch: 0,
       bearing: 0,
@@ -220,6 +242,18 @@ export default function PeruMapEngine({
         [-68.0, 0.5], // Noreste Perú
       ],
       attributionControl: false,
+    });
+
+    map.on('moveend', () => {
+      try {
+        const c = map.getCenter();
+        localStorage.setItem(
+          'rutalink_last_viewport',
+          JSON.stringify({ lat: c.lat, lng: c.lng, zoom: map.getZoom() })
+        );
+      } catch {
+        // ignorar
+      }
     });
 
     map.addControl(
@@ -287,19 +321,23 @@ export default function PeruMapEngine({
     map.setStyle(getMapStyleForMode(themeMode));
   }, [themeMode]);
 
-  // 3. Volar suavemente cuando cambia la provincia activa
+  // 3. Volar suavemente cuando cambia la provincia activa (excepto al hidratar viewport guardado)
   const prevUbigeoRef = useRef(activeProvince.ubigeo);
   useEffect(() => {
     const map = mapRef.current;
     if (!map || prevUbigeoRef.current === activeProvince.ubigeo) return;
     prevUbigeoRef.current = activeProvince.ubigeo;
+    if (skipNextProvinceFly) {
+      clearSkipNextProvinceFly();
+      return;
+    }
     map.flyTo({
       center: activeProvince.center,
       zoom: 13.2,
       speed: 1.4,
       essential: true,
     });
-  }, [activeProvince]);
+  }, [activeProvince, skipNextProvinceFly, clearSkipNextProvinceFly]);
 
   // 4. Volar hacia un destino buscado o GPS
   useEffect(() => {

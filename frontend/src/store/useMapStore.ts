@@ -47,6 +47,7 @@ interface MapStoreState {
   nearbyProvinces: PeruProvince[];
   provinceHistory: ProvinceVisitEntry[];
   provinceBannerMessage: string | null;
+  skipNextProvinceFly: boolean;
 
   // Ubicación GPS actual
   userGps: GeoPoint | null;
@@ -67,6 +68,8 @@ interface MapStoreState {
 
   // Acciones
   setActiveProvince: (province: PeruProvince, coords?: GeoPoint, source?: 'real' | 'simulated') => void;
+  hydrateSavedProvince: () => void;
+  clearSkipNextProvinceFly: () => void;
   updateGpsPosition: (lat: number, lng: number, source?: 'real' | 'simulated') => void;
   clearProvinceBanner: () => void;
   setThemeMode: (mode: MapThemeMode) => void;
@@ -101,6 +104,7 @@ export const useMapStore = create<MapStoreState>((set, get) => ({
     },
   ],
   provinceBannerMessage: null,
+  skipNextProvinceFly: false,
 
   userGps: null,
   gpsSource: 'real',
@@ -141,18 +145,47 @@ export const useMapStore = create<MapStoreState>((set, get) => ({
       });
     }
 
+    if (typeof window !== 'undefined') {
+      try {
+        localStorage.setItem('rutalink_last_ubigeo', province.ubigeo);
+      } catch {
+        // ignorar
+      }
+    }
+
     set({
       activeProvince: province,
       nearbyProvinces: resolved.nearbyProvinces,
       provinceHistory: history,
       userGps: coords ?? get().userGps,
       gpsSource: source,
+      skipNextProvinceFly: false,
       provinceBannerMessage:
         prev.ubigeo !== province.ubigeo
           ? `Ingresaste a la provincia de ${province.name} (${province.department} · UBIGEO ${province.ubigeo})`
           : null,
     });
   },
+
+  hydrateSavedProvince: () => {
+    if (typeof window === 'undefined') return;
+    try {
+      const savedUbigeo = localStorage.getItem('rutalink_last_ubigeo');
+      if (!savedUbigeo || savedUbigeo === get().activeProvince.ubigeo) return;
+      const prov = getProvinceByUbigeo(savedUbigeo);
+      if (!prov) return;
+      const resolved = resolveProvinceFromCoords(prov.center[1], prov.center[0]);
+      set({
+        activeProvince: prov,
+        nearbyProvinces: resolved.nearbyProvinces,
+        skipNextProvinceFly: true,
+      });
+    } catch {
+      // ignorar
+    }
+  },
+
+  clearSkipNextProvinceFly: () => set({ skipNextProvinceFly: false }),
 
   updateGpsPosition: (lat, lng, source = 'real') => {
     const resolved = resolveProvinceFromCoords(lat, lng);
@@ -177,12 +210,21 @@ export const useMapStore = create<MapStoreState>((set, get) => ({
       });
     }
 
+    if (typeof window !== 'undefined') {
+      try {
+        localStorage.setItem('rutalink_last_ubigeo', resolved.province.ubigeo);
+      } catch {
+        // ignorar
+      }
+    }
+
     set({
       userGps: { lat, lng },
       gpsSource: source,
       activeProvince: resolved.province,
       nearbyProvinces: resolved.nearbyProvinces,
       provinceHistory: history,
+      skipNextProvinceFly: false,
       provinceBannerMessage:
         prev.ubigeo !== resolved.province.ubigeo
           ? `Transición automática: ahora operas en ${resolved.province.name} (UBIGEO ${resolved.province.ubigeo})`

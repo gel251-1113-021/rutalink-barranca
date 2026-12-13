@@ -83,6 +83,7 @@ body {
 }
 
 @media (max-width: 1023px) {
+
   .maplibregl-ctrl-bottom-left,
   .maplibregl-ctrl-bottom-right {
     bottom: 84px !important;

@@ -17,6 +17,7 @@ export interface LiveUserPresence {
   driverMessage?: string;
   freeSeats?: number;
   totalSeats?: number;
+  seatLayout?: any[];
   vehicleId?: string;
   plate?: string;
   brandModel?: string;
@@ -110,6 +111,7 @@ export function initializeSockets(io: SocketIOServer): void {
         driverMessage?: string;
         freeSeats?: number;
         totalSeats?: number;
+        seatLayout?: any[];
         vehicleId?: string;
         plate?: string;
         brandModel?: string;
@@ -249,12 +251,13 @@ export function initializeSockets(io: SocketIOServer): void {
           const freeSeats = passengerSeats.filter((s: any) => s?.status === 'free').length;
           const totalSeats = passengerSeats.length;
 
-          // Actualizar también la presencia en vivo del conductor para que los avatares reflejen asientos al instante
+          // Actualizar también la presencia en vivo del conductor para que los avatares y el visor de pasajeros reflejen asientos al instante
           const existing = liveUsersPresence.get(authUserId);
           if (existing) {
             existing.freeSeats = freeSeats;
             existing.totalSeats = totalSeats;
-            existing.driverStatus = freeSeats === 0 && totalSeats > 0 ? 'LLENO' : existing.driverStatus;
+            existing.seatLayout = data.seatLayout;
+            existing.driverStatus = freeSeats === 0 && totalSeats > 0 ? 'LLENO' : existing.driverStatus === 'LLENO' ? 'DISPONIBLE' : existing.driverStatus;
             existing.lastSeen = Date.now();
             liveUsersPresence.set(authUserId, existing);
             io.to(`province_${existing.ubigeo}`).emit('user_presence_single_moved', existing);

@@ -121,6 +121,7 @@ export default function MapWorkspaceShell() {
   const customLayers = useMapStore((s) => s.customLayers);
 
   const setActiveProvince = useMapStore((s) => s.setActiveProvince);
+  const hydrateSavedProvince = useMapStore((s) => s.hydrateSavedProvince);
   const updateGpsPosition = useMapStore((s) => s.updateGpsPosition);
   const clearProvinceBanner = useMapStore((s) => s.clearProvinceBanner);
   const setThemeMode = useMapStore((s) => s.setThemeMode);
@@ -218,8 +219,9 @@ export default function MapWorkspaceShell() {
     }
   }, [themeMode]);
 
-  // Restaurar estacionamiento guardado
+  // Restaurar provincia guardada (sin resetear el viewport) y estacionamiento guardado
   useEffect(() => {
+    hydrateSavedProvince();
     try {
       const saved = localStorage.getItem('rutalink_parking_spot');
       if (saved) {
@@ -365,11 +367,22 @@ export default function MapWorkspaceShell() {
           toast.warning('Nueva alerta vial en tu provincia', `${rep.category.replace('_', ' ')} reportado en vivo.`);
         });
 
-        sock.on('cabin_seat_updated', (data: { vehicleId: string; seatLayout: any[] }) => {
+        sock.on('cabin_seat_updated', (data: { vehicleId: string; seatLayout: any[]; freeSeats?: number; totalSeats?: number }) => {
           setVehicles((prev) =>
             prev.map((v) => (v.id === data.vehicleId ? { ...v, seat_layout: data.seatLayout } : v))
           );
-          toast.info('Asientos actualizados en vivo', 'Una unidad actualizó su disponibilidad.');
+          setLiveUsers((prev) =>
+            prev.map((u) =>
+              u.vehicleId === data.vehicleId
+                ? {
+                    ...u,
+                    seatLayout: data.seatLayout,
+                    freeSeats: data.freeSeats ?? u.freeSeats,
+                    totalSeats: data.totalSeats ?? u.totalSeats,
+                  }
+                : u
+            )
+          );
         });
         sock.on('vehicle_status_changed', (data: { vehicleId: string; status: string; note: string }) => {
           setVehicles((prev) =>
@@ -476,6 +489,7 @@ export default function MapWorkspaceShell() {
         driverMessage: (myOwnVehicle as any)?.status_note || '',
         freeSeats: passSeats.length > 0 ? freeCount : myOwnVehicle?.capacity,
         totalSeats: passSeats.length > 0 ? passSeats.length : myOwnVehicle?.capacity,
+        seatLayout: seatArr,
         vehicleId: myOwnVehicle?.id,
         plate: myOwnVehicle?.plate,
         brandModel: myOwnVehicle?.brand_model,
@@ -2127,33 +2141,35 @@ export default function MapWorkspaceShell() {
                         <Car className="w-4 h-4" />
                         Ver asientos en vivo
                       </button>
-                      <button
-                        type="button"
-                        disabled={isFull}
-                        onClick={() => {
-                          const matchedV = vehicles.find(
-                            (v) => v.id === liveFresh.vehicleId || v.owner_id === liveFresh.userId
-                          );
-                          setSelectedLiveUser(null);
-                          if (isGuest) {
-                            setAuthModalOpen(true);
-                          } else {
-                            setRideTargetDriver({
-                              driverId: liveFresh.userId,
-                              driverName: liveFresh.userName,
-                              vehicleId: matchedV?.id || liveFresh.vehicleId,
-                              plate: matchedV?.plate || liveFresh.plate,
-                              baseFare: (matchedV as any)?.base_fare ?? 3,
-                              expressFare: (matchedV as any)?.express_fare ?? 8,
-                            });
-                            setActiveRidesOpen(true);
-                          }
-                        }}
-                        className="h-11 px-3 rounded-xl bg-subtle hover:bg-canvas border border-line text-ink text-xs font-semibold flex items-center justify-center gap-1.5 disabled:opacity-50"
-                      >
-                        <Navigation className="w-4 h-4 text-amberway" />
-                        {isFull ? 'Unidad llena' : 'Reservar / Pactar'}
-                      </button>
+                      {!isDriverRole && (
+                        <button
+                          type="button"
+                          disabled={isFull}
+                          onClick={() => {
+                            const matchedV = vehicles.find(
+                              (v) => v.id === liveFresh.vehicleId || v.owner_id === liveFresh.userId
+                            );
+                            setSelectedLiveUser(null);
+                            if (isGuest) {
+                              setAuthModalOpen(true);
+                            } else {
+                              setRideTargetDriver({
+                                driverId: liveFresh.userId,
+                                driverName: liveFresh.userName,
+                                vehicleId: matchedV?.id || liveFresh.vehicleId,
+                                plate: matchedV?.plate || liveFresh.plate,
+                                baseFare: (matchedV as any)?.base_fare ?? 3,
+                                expressFare: (matchedV as any)?.express_fare ?? 8,
+                              });
+                              setActiveRidesOpen(true);
+                            }
+                          }}
+                          className="h-11 px-3 rounded-xl bg-subtle hover:bg-canvas border border-line text-ink text-xs font-semibold flex items-center justify-center gap-1.5 disabled:opacity-50"
+                        >
+                          <Navigation className="w-4 h-4 text-amberway" />
+                          {isFull ? 'Unidad llena' : 'Reservar / Pactar'}
+                        </button>
+                      )}
                     </>
                   )}
                   <button
@@ -2223,19 +2239,27 @@ export default function MapWorkspaceShell() {
         onOpenGroupChat={() => setGroupChatOpen(true)}
       />
       {viewedDriverCabin && (() => {
+        const liveFreshCabin =
+          liveUsers.find((u) => u.userId === viewedDriverCabin.userId) || viewedDriverCabin;
         const matchedVeh = vehicles.find(
-          (v) => v.id === viewedDriverCabin.vehicleId || v.owner_id === viewedDriverCabin.userId
+          (v) => v.id === liveFreshCabin.vehicleId || v.owner_id === liveFreshCabin.userId
         );
+        const liveSeats =
+          Array.isArray(liveFreshCabin.seatLayout) && liveFreshCabin.seatLayout.length > 0
+            ? liveFreshCabin.seatLayout
+            : Array.isArray(matchedVeh?.seat_layout)
+            ? matchedVeh.seat_layout
+            : [];
         return (
           <LiveCabinViewerModal
             isOpen={true}
             onClose={() => setViewedDriverCabin(null)}
-            driverName={viewedDriverCabin.userName}
-            plate={matchedVeh?.plate || viewedDriverCabin.plate || 'Sin placa'}
-            brandModel={matchedVeh?.brand_model || viewedDriverCabin.brandModel || 'Unidad activa'}
-            status={matchedVeh?.status || viewedDriverCabin.driverStatus || 'DISPONIBLE'}
-            statusNote={(matchedVeh as any)?.status_note || viewedDriverCabin.driverMessage}
-            vehicleType={matchedVeh?.vehicle_type || viewedDriverCabin.vehicleType}
+            driverName={liveFreshCabin.userName}
+            plate={matchedVeh?.plate || liveFreshCabin.plate || 'Sin placa'}
+            brandModel={matchedVeh?.brand_model || liveFreshCabin.brandModel || 'Unidad activa'}
+            status={liveFreshCabin.driverStatus || matchedVeh?.status || 'DISPONIBLE'}
+            statusNote={liveFreshCabin.driverMessage || (matchedVeh as any)?.status_note}
+            vehicleType={matchedVeh?.vehicle_type || liveFreshCabin.vehicleType}
             presetId={(matchedVeh as any)?.preset_id}
             bodyColor={(matchedVeh as any)?.body_color}
             photoUrl={(matchedVeh as any)?.photo_url}
@@ -2245,29 +2269,33 @@ export default function MapWorkspaceShell() {
             allowsPets={(matchedVeh as any)?.allows_pets}
             allowsCargo={(matchedVeh as any)?.allows_cargo}
             fareNotes={(matchedVeh as any)?.fare_notes}
-            seats={Array.isArray(matchedVeh?.seat_layout) ? matchedVeh.seat_layout : []}
-            onRequestRide={() => {
-              if (isGuest) {
-                setAuthModalOpen(true);
-              } else {
-                setRideTargetDriver({
-                  driverId: viewedDriverCabin.userId,
-                  driverName: viewedDriverCabin.userName,
-                  vehicleId: matchedVeh?.id || viewedDriverCabin.vehicleId,
-                  plate: matchedVeh?.plate || viewedDriverCabin.plate,
-                  baseFare: (matchedVeh as any)?.base_fare ?? 3,
-                  expressFare: (matchedVeh as any)?.express_fare ?? 8,
-                });
-                setActiveRidesOpen(true);
-              }
-            }}
+            seats={liveSeats}
+            onRequestRide={
+              !isDriverRole
+                ? () => {
+                    if (isGuest) {
+                      setAuthModalOpen(true);
+                    } else {
+                      setRideTargetDriver({
+                        driverId: liveFreshCabin.userId,
+                        driverName: liveFreshCabin.userName,
+                        vehicleId: matchedVeh?.id || liveFreshCabin.vehicleId,
+                        plate: matchedVeh?.plate || liveFreshCabin.plate,
+                        baseFare: (matchedVeh as any)?.base_fare ?? 3,
+                        expressFare: (matchedVeh as any)?.express_fare ?? 8,
+                      });
+                      setActiveRidesOpen(true);
+                    }
+                  }
+                : undefined
+            }
             onStartChat={() => {
               if (isGuest) {
                 setAuthModalOpen(true);
               } else {
                 setDirectChatTarget({
-                  userId: viewedDriverCabin.userId,
-                  userName: viewedDriverCabin.userName,
+                  userId: liveFreshCabin.userId,
+                  userName: liveFreshCabin.userName,
                 });
                 setGroupChatOpen(true);
               }

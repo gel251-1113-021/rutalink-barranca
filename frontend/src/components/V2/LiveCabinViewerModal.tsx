@@ -189,6 +189,27 @@ export default function LiveCabinViewerModal({
                 Ocupado ({passengerSeats.length - freeCount})
               </span>
             </div>
+
+            {passengerSeats.length > 0 && (
+              <div className="mt-4 w-full grid grid-cols-2 sm:grid-cols-3 gap-1.5">
+                {passengerSeats.map((s) => {
+                  const isFree = s.status === 'free';
+                  return (
+                    <div
+                      key={s.id}
+                      className={`px-2.5 py-1.5 rounded-lg border text-xs font-semibold flex items-center justify-between ${
+                        isFree
+                          ? 'bg-emerald-50 dark:bg-emerald-950/30 border-[#0D7A5F] text-[#0D7A5F]'
+                          : 'bg-red-50 dark:bg-red-950/30 border-red-600 text-red-600'
+                      }`}
+                    >
+                      <span className="truncate">{s.label}</span>
+                      <span>{isFree ? 'Libre' : 'Lleno'}</span>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">

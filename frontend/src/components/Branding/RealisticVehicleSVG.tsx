@@ -43,21 +43,39 @@ export default function RealisticVehicleSVG({
 
   const isTrunkFree = trunkStatus !== 'OCUPADO';
 
-  const getSeatStatus = (seatId: string, defaultStatus: 'free' | 'occupied' = 'free'): boolean => {
-    if (!Array.isArray(seats)) return defaultStatus === 'free';
-    const s = seats.find(item => 
-      item && (
-        item.id === seatId || 
-        (typeof item.label === 'string' && item.label.toLowerCase().includes(seatId.toLowerCase()))
-      )
+  const passengerSeats = Array.isArray(seats)
+    ? seats.filter((item) => item && item.type !== 'driver')
+    : [];
+
+  const resolveSeat = (seatKey: string): VehicleSeat | undefined => {
+    if (!Array.isArray(seats) || seats.length === 0) return undefined;
+    const exact = seats.find((item) => item && item.id === seatKey);
+    if (exact) return exact;
+    const match = /^s(\d+)$/i.exec(seatKey);
+    if (match) {
+      const idx = parseInt(match[1], 10) - 1;
+      if (idx >= 0 && idx < passengerSeats.length) {
+        return passengerSeats[idx];
+      }
+    }
+    return seats.find(
+      (item) =>
+        item &&
+        typeof item.label === 'string' &&
+        item.label.toLowerCase().includes(seatKey.toLowerCase())
     );
+  };
+
+  const getSeatStatus = (seatId: string, defaultStatus: 'free' | 'occupied' = 'free'): boolean => {
+    const s = resolveSeat(seatId);
     if (!s) return defaultStatus === 'free';
     return s.status === 'free';
   };
 
   const handleSeatClick = (seatId: string) => {
     if (!interactive || !onToggleSeat) return;
-    onToggleSeat(seatId);
+    const resolved = resolveSeat(seatId);
+    onToggleSeat(resolved ? resolved.id : seatId);
   };
 
   /* =========================================================================
