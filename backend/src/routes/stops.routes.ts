@@ -102,11 +102,11 @@ router.get('/:id/details', async (req: ProvinceRequest, res: Response): Promise<
       // Encargados / Administradores del grupo
       const contactsRes = await dbPool.query(
         `
-        SELECT DISTINCT p.id AS user_id, p.full_name, p.phone, gm.role_in_group AS role
+        SELECT DISTINCT ON (p.id) p.id AS user_id, p.full_name, p.phone, gm.role_in_group::text AS role
         FROM public.group_members gm
         JOIN public.profiles p ON p.id = gm.user_id
         WHERE gm.group_id = $1
-          AND gm.role_in_group IN ('ADMIN_EMPRESA', 'ENCARGADO_PARADERO', 'ADMIN_GRUPO_PASAJEROS')
+          AND gm.role_in_group::text IN ('ADMIN_EMPRESA', 'ENCARGADO_PARADERO', 'ADMIN_GRUPO_PASAJEROS')
         LIMIT 10;
         `,
         [stop.group_id]
@@ -116,7 +116,7 @@ router.get('/:id/details', async (req: ProvinceRequest, res: Response): Promise<
       // Conductores afiliados con su vehículo
       const driversRes = await dbPool.query(
         `
-        SELECT DISTINCT
+        SELECT DISTINCT ON (p.id)
           p.id AS user_id,
           p.full_name,
           p.phone,
@@ -131,7 +131,7 @@ router.get('/:id/details', async (req: ProvinceRequest, res: Response): Promise<
         JOIN public.profiles p ON p.id = gm.user_id
         LEFT JOIN public.vehicles v ON v.owner_id = p.id
         WHERE gm.group_id = $1
-          AND gm.role_in_group IN ('CONDUCTOR_AFILIADO', 'ADMIN_EMPRESA')
+          AND gm.role_in_group::text IN ('CONDUCTOR_AFILIADO', 'ADMIN_EMPRESA')
         LIMIT 25;
         `,
         [stop.group_id]
