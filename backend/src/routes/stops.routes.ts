@@ -57,6 +57,105 @@ router.get('/', async (req: ProvinceRequest, res: Response): Promise<void> => {
   }
 });
 
+// GET /api/stops/:id/details — Ficha completa de un paradero demarcado (contactos de encargado/admin + conductores afiliados)
+router.get('/:id/details', async (req: ProvinceRequest, res: Response): Promise<void> => {
+  const stopId = String(req.params.id || '').trim();
+  if (!stopId) {
+    res.status(400).json({ error: 'ID de paradero inválido.' });
+    return;
+  }
+
+  try {
+    const stopRes = await dbPool.query(
+      `
+      SELECT
+        s.id, s.name, s.type, s.address_reference, s.ubigeo_prov, s.group_id,
+        ST_Y(s.location::geometry) AS latitude,
+        ST_X(s.location::geometry) AS longitude,
+        COALESCE(sls.queued_vehicles_count, 0) AS queued_vehicles_count,
+        sls.status_note,
+        g.name AS group_name,
+        g.type AS group_type,
+        g.contact_phone AS group_phone,
+        g.fare_range AS group_fare_range,
+        g.description AS group_description,
+        g.created_by AS group_admin_id
+      FROM public.stops s
+      LEFT JOIN public.groups g ON g.id = s.group_id
+      LEFT JOIN public.stop_live_status sls ON sls.stop_id = s.id
+      WHERE s.id = $1 AND s.is_active = TRUE
+      LIMIT 1;
+      `,
+      [stopId]
+    );
+
+    const stop = stopRes.rows[0];
+    if (!stop) {
+      res.status(404).json({ error: 'Paradero no encontrado.' });
+      return;
+    }
+
+    let contacts: any[] = [];
+    let affiliatedDrivers: any[] = [];
+
+    if (stop.group_id) {
+      // Encargados / Administradores del grupo
+      const contactsRes = await dbPool.query(
+        `
+        SELECT DISTINCT p.id AS user_id, p.full_name, p.phone, gm.role_in_group AS role
+        FROM public.group_members gm
+        JOIN public.profiles p ON p.id = gm.user_id
+        WHERE gm.group_id = $1
+          AND gm.role_in_group IN ('ADMIN_EMPRESA', 'ENCARGADO_PARADERO', 'ADMIN_GRUPO_PASAJEROS')
+        LIMIT 10;
+        `,
+        [stop.group_id]
+      );
+      contacts = contactsRes.rows;
+
+      // Conductores afiliados con su vehículo
+      const driversRes = await dbPool.query(
+        `
+        SELECT DISTINCT
+          p.id AS user_id,
+          p.full_name,
+          p.phone,
+          v.id AS vehicle_id,
+          v.plate,
+          v.brand_model,
+          v.status,
+          v.capacity,
+          v.seat_layout,
+          v.status_note
+        FROM public.group_members gm
+        JOIN public.profiles p ON p.id = gm.user_id
+        LEFT JOIN public.vehicles v ON v.owner_id = p.id
+        WHERE gm.group_id = $1
+          AND gm.role_in_group IN ('CONDUCTOR_AFILIADO', 'ADMIN_EMPRESA')
+        LIMIT 25;
+        `,
+        [stop.group_id]
+      );
+
+      affiliatedDrivers = driversRes.rows.map((d) => {
+        const seats = Array.isArray(d.seat_layout) ? d.seat_layout : [];
+        const passSeats = seats.filter((s: any) => s?.type === 'passenger');
+        const freeSeats = passSeats.filter((s: any) => s?.status === 'free').length;
+        return {
+          ...d,
+          freeSeats: passSeats.length > 0 ? freeSeats : d.capacity ?? 0,
+          totalSeats: passSeats.length > 0 ? passSeats.length : d.capacity ?? 0,
+        };
+      });
+    }
+
+    res.json({ stop, contacts, affiliatedDrivers });
+  } catch (err) {
+    console.error('[Stop Details GET Error]:', err);
+    res.status(500).json({ error: 'Error consultando información del paradero.' });
+  }
+});
+
 // POST /api/stops — Demarcar un paradero exacto en la provincia activa (Solo Admin/Despachador)
 router.post('/', requireAuth, async (req: AuthenticatedRequest & ProvinceRequest, res: Response): Promise<void> => {
   if (!req.user?.id) {
@@ -87,12 +186,29 @@ router.post('/', requireAuth, async (req: AuthenticatedRequest & ProvinceRequest
   const { name, type, address_reference, lat, lng, group_id } = parsed.data;
 
   try {
+    // Si no envió group_id, asociar automáticamente al grupo/empresa que administra o despacha el usuario
+    let resolvedGroupId = group_id || null;
+    if (!resolvedGroupId) {
+      const grpRes = await dbPool.query(
+        `
+        SELECT g.id FROM public.groups g
+        LEFT JOIN public.group_members gm ON gm.group_id = g.id AND gm.user_id = $1
+        WHERE g.created_by = $1 OR gm.role_in_group IN ('ADMIN_EMPRESA', 'ENCARGADO_PARADERO')
+        ORDER BY g.created_at DESC
+        LIMIT 1;
+        `,
+        [req.user.id]
+      );
+      resolvedGroupId = grpRes.rows[0]?.id || null;
+    }
+
     const inserted = await dbPool.query(
       `
       INSERT INTO public.stops (group_id, name, type, location, address_reference, ubigeo_prov, is_active)
       VALUES ($1, $2, $3::stop_type, ST_SetSRID(ST_MakePoint($4, $5), 4326), $6, $7, TRUE)
       RETURNING
         id,
+        group_id,
         name,
         type,
         address_reference,
@@ -101,7 +217,7 @@ router.post('/', requireAuth, async (req: AuthenticatedRequest & ProvinceRequest
         ST_X(location::geometry) AS longitude,
         created_at;
       `,
-      [group_id || null, name.trim(), type, lng, lat, address_reference?.trim() || null, ubigeo]
+      [resolvedGroupId, name.trim(), type, lng, lat, address_reference?.trim() || null, ubigeo]
     );
 
     res.status(201).json({ stop: inserted.rows[0] });

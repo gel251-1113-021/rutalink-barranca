@@ -30,7 +30,8 @@ self.addEventListener('push', (event) => {
       body: payload.body,
       tag: payload.tag,
       renotify: true,
-      vibrate: [120, 60, 120],
+      silent: false,
+      vibrate: [200, 80, 200],
       data: { url: payload.url || '/' },
     })
   );

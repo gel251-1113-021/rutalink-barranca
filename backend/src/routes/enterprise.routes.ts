@@ -218,4 +218,98 @@ router.get('/tbac-status', requireAuth, async (req: AuthenticatedRequest, res: R
   }
 });
 
+// GET /api/enterprise/provincial-groups — Lista grupos comunitarios y empresas/comités de la provincia activa
+router.get('/provincial-groups', async (req: ProvinceRequest, res: Response): Promise<void> => {
+  const ubigeo = req.provinceUbigeo || '1502';
+  try {
+    const result = await dbPool.query(
+      `
+      SELECT
+        g.id, g.name, g.type, g.description, g.contact_phone, g.fare_range, g.ubigeo_prov, g.created_at,
+        (SELECT COUNT(*)::int FROM public.group_members gm WHERE gm.group_id = g.id) AS members_count,
+        (SELECT COUNT(*)::int FROM public.stops s WHERE s.group_id = g.id AND s.is_active = TRUE) AS stops_count
+      FROM public.groups g
+      WHERE g.ubigeo_prov = $1 AND g.is_active = TRUE
+      ORDER BY g.type ASC, g.created_at DESC
+      LIMIT 40;
+      `,
+      [ubigeo]
+    );
+    res.json({ ubigeo, groups: result.rows });
+  } catch (err) {
+    console.error('[Provincial Groups GET Error]:', err);
+    res.status(500).json({ error: 'Error cargando grupos de la provincia.' });
+  }
+});
+
+// POST /api/enterprise/community-groups — Cualquier usuario autenticado puede crear un Grupo Comunitario de Pasajeros
+router.post('/community-groups', requireAuth, async (req: AuthenticatedRequest & ProvinceRequest, res: Response): Promise<void> => {
+  if (!req.user?.id) {
+    res.status(401).json({ error: 'No autorizado' });
+    return;
+  }
+
+  const schema = z.object({
+    name: z.string().trim().min(3).max(120),
+    description: z.string().trim().max(260).optional(),
+    fareRange: z.string().trim().max(60).optional(),
+  });
+
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Ingresa un nombre válido (mín. 3 caracteres) para tu grupo comunitario.' });
+    return;
+  }
+
+  const ubigeo = req.provinceUbigeo || '1502';
+  try {
+    const grpRes = await dbPool.query(
+      `
+      INSERT INTO public.groups (name, type, description, fare_range, ubigeo_prov, created_by, is_active)
+      VALUES ($1, 'COMUNITARIO', $2, $3, $4, $5, TRUE)
+      RETURNING *;
+      `,
+      [parsed.data.name, parsed.data.description || null, parsed.data.fareRange || null, ubigeo, req.user.id]
+    );
+    const group = grpRes.rows[0];
+    if (group?.id) {
+      await dbPool.query(
+        `
+        INSERT INTO public.group_members (group_id, user_id, role_in_group, status)
+        VALUES ($1, $2, 'PASAJERO'::user_role, 'ACTIVO')
+        ON CONFLICT (group_id, user_id) DO NOTHING;
+        `,
+        [group.id, req.user.id]
+      );
+    }
+    res.status(201).json({ group });
+  } catch (err) {
+    console.error('[Create Community Group Error]:', err);
+    res.status(500).json({ error: 'No se pudo crear el grupo comunitario.' });
+  }
+});
+
+// POST /api/enterprise/groups/:id/join — Unirse a un grupo comunitario o seguir una empresa como pasajero
+router.post('/groups/:id/join', requireAuth, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+  if (!req.user?.id) {
+    res.status(401).json({ error: 'No autorizado' });
+    return;
+  }
+  const groupId = String(req.params.id || '').trim();
+  try {
+    await dbPool.query(
+      `
+      INSERT INTO public.group_members (group_id, user_id, role_in_group, status)
+      VALUES ($1, $2, 'PASAJERO'::user_role, 'ACTIVO')
+      ON CONFLICT (group_id, user_id) DO NOTHING;
+      `,
+      [groupId, req.user.id]
+    );
+    res.json({ success: true });
+  } catch (err) {
+    console.error('[Join Group Error]:', err);
+    res.status(500).json({ error: 'No se pudo unir al grupo.' });
+  }
+});
+
 export default router;

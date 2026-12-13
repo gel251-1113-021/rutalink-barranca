@@ -86,11 +86,11 @@ const SATELLITE_STYLE: maplibregl.StyleSpecification = {
     esri_sat: {
       type: 'raster',
       tiles: [
-        'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+        'https://clarity.maptiles.arcgis.com/arcgis/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
       ],
       tileSize: 256,
       maxzoom: 17,
-      attribution: 'Tiles © Esri — Maxar, Earthstar Geographics',
+      attribution: 'Tiles © Esri Clarity — Maxar, Earthstar Geographics',
     },
   },
   layers: [
@@ -98,6 +98,10 @@ const SATELLITE_STYLE: maplibregl.StyleSpecification = {
       id: 'esri-satellite-layer',
       type: 'raster',
       source: 'esri_sat',
+      paint: {
+        'raster-contrast': 0.1,
+        'raster-saturation': 0.08,
+      },
     },
   ],
 };
@@ -108,11 +112,11 @@ const HYBRID_STYLE: maplibregl.StyleSpecification = {
     esri_sat: {
       type: 'raster',
       tiles: [
-        'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+        'https://clarity.maptiles.arcgis.com/arcgis/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
       ],
       tileSize: 256,
       maxzoom: 17,
-      attribution: 'Tiles © Esri — Maxar, Earthstar Geographics',
+      attribution: 'Tiles © Esri Clarity — Maxar, Earthstar Geographics',
     },
     esri_roads: {
       type: 'raster',

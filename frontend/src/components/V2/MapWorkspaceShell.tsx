@@ -64,7 +64,10 @@ import {
 import ProvinceSwitcherModal from './ProvinceSwitcherModal';
 import AdminEnterpriseModal from './AdminEnterpriseModal';
 import LiveCabinViewerModal from './LiveCabinViewerModal';
+import StopDetailsModal from './StopDetailsModal';
+import CommunityGroupsModal from './CommunityGroupsModal';
 import { toast } from '../../store/useToastStore';
+import { playNotificationSound } from '../../lib/soundAlerts';
 
 // Modales existentes de RutaLink integrados progresivamente
 import AuthModal from '../AuthModal';
@@ -187,10 +190,12 @@ export default function MapWorkspaceShell() {
   const [activeRidesOpen, setActiveRidesOpen] = useState(false);
   const [adminEnterpriseOpen, setAdminEnterpriseOpen] = useState(false);
 
-  // Avatar en vivo seleccionado + chat directo + visor de asientos para pasajeros + no leídos
+  // Avatar en vivo seleccionado + chat directo + visor de asientos + ficha de paradero + grupos
   const [selectedLiveUser, setSelectedLiveUser] = useState<LivePresenceItem | null>(null);
   const [directChatTarget, setDirectChatTarget] = useState<{ userId: string; userName: string } | null>(null);
   const [viewedDriverCabin, setViewedDriverCabin] = useState<LivePresenceItem | null>(null);
+  const [selectedStopId, setSelectedStopId] = useState<string | null>(null);
+  const [communityGroupsOpen, setCommunityGroupsOpen] = useState(false);
   const [unreadMessagesCount, setUnreadMessagesCount] = useState(0);
 
   // Pull-to-refresh táctil desde la franja superior en móviles
@@ -308,6 +313,7 @@ export default function MapWorkspaceShell() {
 
         sock.on('live_report_created', (rep: LiveRoadReport) => {
           setLiveReports((prev) => [rep, ...prev.filter((r) => r.id !== rep.id)]);
+          playNotificationSound('alert');
           toast.warning('Nueva alerta vial en tu provincia', `${rep.category.replace('_', ' ')} reportado en vivo.`);
         });
 
@@ -324,6 +330,7 @@ export default function MapWorkspaceShell() {
             )
           );
           if (data.note) {
+            playNotificationSound('message');
             toast.info('Aviso de conductor en tu provincia', data.note);
           }
         });
@@ -331,6 +338,7 @@ export default function MapWorkspaceShell() {
         sock.on('direct_message_received', (msg: any) => {
           if (msg?.sender_id === user?.id) return;
           setUnreadMessagesCount((c) => c + 1);
+          playNotificationSound('message');
           toast.info(
             `Mensaje de ${msg?.sender_name || 'Usuario'}`,
             String(msg?.message || '').slice(0, 90)
@@ -1400,6 +1408,7 @@ export default function MapWorkspaceShell() {
                       type="button"
                       onClick={() => {
                         setFlyToTarget({ lat: s.latitude, lng: s.longitude, zoom: 16.5, ts: Date.now() });
+                        setSelectedStopId(s.id);
                         setMobileSheetOpen(false);
                       }}
                       className="w-full text-left px-4 py-3 rounded-xl bg-surface hover:bg-subtle border border-line flex items-center justify-between gap-3"
@@ -1427,6 +1436,18 @@ export default function MapWorkspaceShell() {
                 <span className="flex items-center gap-2.5">
                   <Navigation className="w-4 h-4" />
                   Solicitar o pactar carrera
+                </span>
+                <ChevronRight className="w-4 h-4" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setCommunityGroupsOpen(true)}
+                className="w-full h-12 px-4 rounded-xl bg-surface hover:bg-subtle border border-line text-ink text-sm font-semibold flex items-center justify-between transition-colors"
+              >
+                <span className="flex items-center gap-2.5">
+                  <Building2 className="w-4 h-4 text-brand" />
+                  Grupos comunitarios y empresas
                 </span>
                 <ChevronRight className="w-4 h-4" />
               </button>
@@ -1596,15 +1617,7 @@ export default function MapWorkspaceShell() {
           flyToTarget={flyToTarget}
           onSelectLiveUser={(lu) => setSelectedLiveUser(lu)}
           onSelectStop={(stop) => {
-            setSelectedPoint({
-              lat: stop.latitude,
-              lng: stop.longitude,
-              title: stop.name,
-              subtitle: stop.address_reference || 'Paradero registrado',
-              plusCode: encodePlusCode(stop.latitude, stop.longitude),
-              provinceUbigeo: activeProvince.ubigeo,
-              provinceName: activeProvince.name,
-            });
+            setSelectedStopId(stop.id);
           }}
           onSelectVehicle={(v) => {
             setSelectedPoint({
@@ -2091,6 +2104,28 @@ export default function MapWorkspaceShell() {
       <AdminEnterpriseModal
         isOpen={adminEnterpriseOpen}
         onClose={() => setAdminEnterpriseOpen(false)}
+      />
+      <StopDetailsModal
+        stopId={selectedStopId}
+        onClose={() => setSelectedStopId(null)}
+        onOpenDirectChat={(target) => {
+          if (isGuest) {
+            setAuthModalOpen(true);
+          } else {
+            setDirectChatTarget(target);
+            setGroupChatOpen(true);
+          }
+        }}
+      />
+      <CommunityGroupsModal
+        isOpen={communityGroupsOpen}
+        onClose={() => setCommunityGroupsOpen(false)}
+        isGuest={isGuest}
+        onRequireAuth={() => {
+          setCommunityGroupsOpen(false);
+          setAuthModalOpen(true);
+        }}
+        onOpenGroupChat={() => setGroupChatOpen(true)}
       />
       {viewedDriverCabin && (() => {
         const matchedVeh = vehicles.find(
