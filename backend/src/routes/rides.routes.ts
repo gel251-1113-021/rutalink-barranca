@@ -6,6 +6,7 @@ import { AuthenticatedRequest, requireAuth } from '../middleware/auth.js';
 import { ProvinceRequest } from '../middleware/province.js';
 import { io } from '../server.js';
 import { PushService } from '../services/push.service.js';
+import { EmailService } from '../services/email.service.js';
 
 const router = Router();
 
@@ -267,28 +268,323 @@ router.patch('/:id/respond', requireAuth, async (req: AuthenticatedRequest & Pro
   }
 });
 
-// PATCH /api/rides/:id/cancel — Pasajero cancela su solicitud
+// Helper para obtener datos completos de pasajero, conductor y vehículo para correos de documentación
+async function getRideEmailContext(ride: any) {
+  const [passRes, drvRes] = await Promise.all([
+    dbPool.query('SELECT email, full_name FROM public.profiles WHERE id = $1 LIMIT 1;', [ride.passenger_id]),
+    ride.driver_id
+      ? dbPool.query(
+          `
+          SELECT p.email, p.full_name, v.plate, v.brand_model
+          FROM public.profiles p
+          LEFT JOIN public.vehicles v ON v.owner_id = p.id
+          WHERE p.id = $1
+          LIMIT 1;
+          `,
+          [ride.driver_id]
+        )
+      : Promise.resolve({ rows: [] as any[] }),
+  ]);
+
+  return {
+    passengerEmail: passRes.rows[0]?.email || '',
+    passengerName: passRes.rows[0]?.full_name || ride.passenger_name || 'Pasajero',
+    driverEmail: drvRes.rows[0]?.email || '',
+    driverName: drvRes.rows[0]?.full_name || 'Conductor',
+    plate: drvRes.rows[0]?.plate || 'En verificación',
+    vehicleLabel: drvRes.rows[0]?.brand_model || 'Vehículo RutaLink',
+  };
+}
+
+// PATCH /api/rides/:id/passenger-accept — Pasajero acepta contraoferta del conductor
+router.patch('/:id/passenger-accept', requireAuth, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+  if (!req.user?.id) {
+    res.status(401).json({ error: 'No autorizado' });
+    return;
+  }
+  const rideId = String(req.params.id || '').trim();
+  try {
+    const upd = await dbPool.query(
+      `
+      UPDATE public.ride_requests
+      SET status = 'ACEPTADO',
+          proposed_fare = COALESCE(driver_fare, proposed_fare),
+          updated_at = NOW()
+      WHERE id = $1 AND passenger_id = $2 AND status = 'CONTRAOFERTA'
+      RETURNING *;
+      `,
+      [rideId, req.user.id]
+    );
+    if (upd.rowCount === 0) {
+      res.status(404).json({ error: 'No se encontró una contraoferta pendiente para aceptar.' });
+      return;
+    }
+    const ride = upd.rows[0];
+    if (ride.driver_id) {
+      io.to(`user_${ride.driver_id}`).emit('ride_status_updated', ride);
+      PushService.sendToUser(ride.driver_id, {
+        title: `¡${ride.passenger_name} aceptó tu contraoferta!`,
+        body: `Tarifa acordada: S/ ${Number(ride.driver_fare || ride.proposed_fare).toFixed(2)} · Pídele el PIN al abordar.`,
+        url: '/?open=rides',
+        tag: `ride-acc-${ride.id}`,
+        ubigeo: ride.ubigeo_prov,
+      }).catch(() => null);
+    }
+    io.to(`user_${ride.passenger_id}`).emit('ride_status_updated', ride);
+    res.json({ ride });
+  } catch (err) {
+    console.error('[Rides Passenger Accept Error]:', err);
+    res.status(500).json({ error: 'No se pudo aceptar la contraoferta.' });
+  }
+});
+
+// PATCH /api/rides/:id/start — Inicio seguro de carrera validando PIN de 4 dígitos + correo a ambas partes
+router.patch('/:id/start', requireAuth, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+  if (!req.user?.id) {
+    res.status(401).json({ error: 'No autorizado' });
+    return;
+  }
+  const rideId = String(req.params.id || '').trim();
+  const pinInput = typeof req.body?.pin === 'string' ? req.body.pin.trim() : '';
+
+  try {
+    const existingRes = await dbPool.query('SELECT * FROM public.ride_requests WHERE id = $1 LIMIT 1;', [rideId]);
+    const existing = existingRes.rows[0];
+    if (!existing) {
+      res.status(404).json({ error: 'Carrera no encontrada.' });
+      return;
+    }
+    if (existing.driver_id !== req.user.id) {
+      res.status(403).json({ error: 'Solo el conductor asignado puede iniciar la carrera.' });
+      return;
+    }
+    if (existing.status !== 'ACEPTADO') {
+      res.status(400).json({ error: 'La carrera debe estar en estado ACEPTADO para iniciarse.' });
+      return;
+    }
+    if (String(existing.security_pin).trim() !== pinInput) {
+      res.status(400).json({ error: 'PIN de seguridad incorrecto. Solicítalo al pasajero antes de iniciar.' });
+      return;
+    }
+
+    const upd = await dbPool.query(
+      `
+      UPDATE public.ride_requests
+      SET status = 'EN_CURSO', started_at = NOW(), updated_at = NOW()
+      WHERE id = $1
+      RETURNING *;
+      `,
+      [rideId]
+    );
+    const ride = upd.rows[0];
+
+    io.to(`user_${ride.passenger_id}`).emit('ride_status_updated', ride);
+    io.to(`user_${ride.driver_id}`).emit('ride_status_updated', ride);
+
+    const ctx = await getRideEmailContext(ride);
+    const fareStr = Number(ride.driver_fare || ride.proposed_fare).toFixed(2);
+    const startedLabel = new Date().toLocaleTimeString('es-PE', { timeZone: 'America/Lima', hour: '2-digit', minute: '2-digit' });
+
+    PushService.sendToUser(ride.passenger_id, {
+      title: '¡Carrera iniciada de forma segura!',
+      body: `PIN verificado con ${ctx.driverName} (${ctx.plate}). Buen viaje.`,
+      url: '/?open=rides',
+      tag: `ride-start-${ride.id}`,
+      ubigeo: ride.ubigeo_prov,
+    }).catch(() => null);
+
+    // Documentación automática en correo a ambas partes
+    if (ctx.passengerEmail) {
+      EmailService.sendRideDocumentEmail({
+        to: ctx.passengerEmail,
+        recipientRole: 'PASAJERO',
+        event: 'STARTED',
+        rideId: ride.id,
+        passengerName: ctx.passengerName,
+        driverName: ctx.driverName,
+        plate: ctx.plate,
+        vehicleLabel: ctx.vehicleLabel,
+        originLabel: ride.origin,
+        destinationLabel: ride.destination,
+        fare: fareStr,
+        pin: ride.security_pin,
+        startedAt: startedLabel,
+      }).catch(() => null);
+    }
+    if (ctx.driverEmail) {
+      EmailService.sendRideDocumentEmail({
+        to: ctx.driverEmail,
+        recipientRole: 'CONDUCTOR',
+        event: 'STARTED',
+        rideId: ride.id,
+        passengerName: ctx.passengerName,
+        driverName: ctx.driverName,
+        plate: ctx.plate,
+        vehicleLabel: ctx.vehicleLabel,
+        originLabel: ride.origin,
+        destinationLabel: ride.destination,
+        fare: fareStr,
+        pin: ride.security_pin,
+        startedAt: startedLabel,
+      }).catch(() => null);
+    }
+
+    res.json({ ride, message: 'Carrera iniciada con PIN verificado. Constancia enviada por correo.' });
+  } catch (err) {
+    console.error('[Rides Start Error]:', err);
+    res.status(500).json({ error: 'No se pudo iniciar la carrera.' });
+  }
+});
+
+// PATCH /api/rides/:id/complete — Finalización segura de carrera + comprobante oficial por correo a ambos
+router.patch('/:id/complete', requireAuth, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+  if (!req.user?.id) {
+    res.status(401).json({ error: 'No autorizado' });
+    return;
+  }
+  const rideId = String(req.params.id || '').trim();
+
+  try {
+    const existingRes = await dbPool.query('SELECT * FROM public.ride_requests WHERE id = $1 LIMIT 1;', [rideId]);
+    const existing = existingRes.rows[0];
+    if (!existing) {
+      res.status(404).json({ error: 'Carrera no encontrada.' });
+      return;
+    }
+    if (existing.passenger_id !== req.user.id && existing.driver_id !== req.user.id) {
+      res.status(403).json({ error: 'No participas en esta carrera.' });
+      return;
+    }
+    if (existing.status !== 'EN_CURSO' && existing.status !== 'ACEPTADO') {
+      res.status(400).json({ error: 'Solo puedes finalizar una carrera activa.' });
+      return;
+    }
+
+    const upd = await dbPool.query(
+      `
+      UPDATE public.ride_requests
+      SET status = 'COMPLETADO', completed_at = NOW(), updated_at = NOW()
+      WHERE id = $1
+      RETURNING *;
+      `,
+      [rideId]
+    );
+    const ride = upd.rows[0];
+
+    io.to(`user_${ride.passenger_id}`).emit('ride_status_updated', ride);
+    if (ride.driver_id) io.to(`user_${ride.driver_id}`).emit('ride_status_updated', ride);
+
+    const ctx = await getRideEmailContext(ride);
+    const fareStr = Number(ride.driver_fare || ride.proposed_fare).toFixed(2);
+    const startedLabel = ride.started_at
+      ? new Date(ride.started_at).toLocaleTimeString('es-PE', { timeZone: 'America/Lima', hour: '2-digit', minute: '2-digit' })
+      : null;
+    const completedLabel = new Date().toLocaleTimeString('es-PE', { timeZone: 'America/Lima', hour: '2-digit', minute: '2-digit' });
+
+    const otherUserId = req.user.id === ride.passenger_id ? ride.driver_id : ride.passenger_id;
+    if (otherUserId) {
+      PushService.sendToUser(otherUserId, {
+        title: 'Carrera finalizada con éxito',
+        body: `${ride.origin} → ${ride.destination} · S/ ${fareStr}. Comprobante enviado a tu correo.`,
+        url: '/?open=rides',
+        tag: `ride-done-${ride.id}`,
+        ubigeo: ride.ubigeo_prov,
+      }).catch(() => null);
+    }
+
+    if (ctx.passengerEmail) {
+      EmailService.sendRideDocumentEmail({
+        to: ctx.passengerEmail,
+        recipientRole: 'PASAJERO',
+        event: 'COMPLETED',
+        rideId: ride.id,
+        passengerName: ctx.passengerName,
+        driverName: ctx.driverName,
+        plate: ctx.plate,
+        vehicleLabel: ctx.vehicleLabel,
+        originLabel: ride.origin,
+        destinationLabel: ride.destination,
+        fare: fareStr,
+        pin: ride.security_pin,
+        startedAt: startedLabel,
+        completedAt: completedLabel,
+      }).catch(() => null);
+    }
+    if (ctx.driverEmail) {
+      EmailService.sendRideDocumentEmail({
+        to: ctx.driverEmail,
+        recipientRole: 'CONDUCTOR',
+        event: 'COMPLETED',
+        rideId: ride.id,
+        passengerName: ctx.passengerName,
+        driverName: ctx.driverName,
+        plate: ctx.plate,
+        vehicleLabel: ctx.vehicleLabel,
+        originLabel: ride.origin,
+        destinationLabel: ride.destination,
+        fare: fareStr,
+        pin: ride.security_pin,
+        startedAt: startedLabel,
+        completedAt: completedLabel,
+      }).catch(() => null);
+    }
+
+    res.json({ ride, message: 'Carrera finalizada. Enviamos el comprobante a ambos correos.' });
+  } catch (err) {
+    console.error('[Rides Complete Error]:', err);
+    res.status(500).json({ error: 'No se pudo finalizar la carrera.' });
+  }
+});
+
+// PATCH /api/rides/:id/cancel — Cancelación bidireccional (Pasajero O Conductor) con aviso en vivo + Push
 router.patch('/:id/cancel', requireAuth, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
   if (!req.user?.id) {
     res.status(401).json({ error: 'No autorizado' });
     return;
   }
+  const rideId = String(req.params.id || '').trim();
+  const reason = typeof req.body?.reason === 'string' && req.body.reason.trim()
+    ? req.body.reason.trim().slice(0, 180)
+    : 'Cancelado por el usuario';
 
   try {
     const resUpd = await dbPool.query(
       `
       UPDATE public.ride_requests
-      SET status = 'CANCELADO', updated_at = NOW()
-      WHERE id = $1 AND passenger_id = $2
+      SET status = 'CANCELADO',
+          cancelled_by = $2,
+          cancel_reason = $3,
+          updated_at = NOW()
+      WHERE id = $1
+        AND (passenger_id = $2 OR driver_id = $2)
+        AND status IN ('PENDIENTE', 'CONTRAOFERTA', 'ACEPTADO', 'EN_CURSO')
       RETURNING *;
       `,
-      [req.params.id, req.user.id]
+      [rideId, req.user.id, reason]
     );
     if (resUpd.rowCount === 0) {
-      res.status(404).json({ error: 'Solicitud no encontrada.' });
+      res.status(404).json({ error: 'Solicitud no encontrada o ya finalizada.' });
       return;
     }
-    res.json({ ride: resUpd.rows[0] });
+
+    const ride = resUpd.rows[0];
+    const cancelledByPassenger = req.user.id === ride.passenger_id;
+    const otherUserId = cancelledByPassenger ? ride.driver_id : ride.passenger_id;
+
+    io.to(`user_${ride.passenger_id}`).emit('ride_status_updated', ride);
+    if (ride.driver_id) io.to(`user_${ride.driver_id}`).emit('ride_status_updated', ride);
+
+    if (otherUserId) {
+      PushService.sendToUser(otherUserId, {
+        title: cancelledByPassenger ? 'El pasajero canceló la carrera' : 'El conductor canceló la carrera',
+        body: `${ride.origin} → ${ride.destination} · Motivo: ${reason}`,
+        url: '/?open=rides',
+        tag: `ride-cancel-${ride.id}`,
+        ubigeo: ride.ubigeo_prov,
+      }).catch(() => null);
+    }
+
+    res.json({ ride });
   } catch (err) {
     console.error('[Rides Cancel Error]:', err);
     res.status(500).json({ error: 'No se pudo cancelar la solicitud.' });

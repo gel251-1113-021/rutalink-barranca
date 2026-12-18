@@ -1,5 +1,6 @@
 # Private local workspace (NEVER committed to Git)
 _privado/
+catedra/
 
 # Environment variables
 .env

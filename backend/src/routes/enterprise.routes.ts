@@ -221,24 +221,105 @@ router.get('/tbac-status', requireAuth, async (req: AuthenticatedRequest, res: R
 // GET /api/enterprise/provincial-groups — Lista grupos comunitarios y empresas/comités de la provincia activa
 router.get('/provincial-groups', async (req: ProvinceRequest, res: Response): Promise<void> => {
   const ubigeo = req.provinceUbigeo || '1502';
+  let currentUserId: string | null = null;
+  const authHeader = req.headers.authorization;
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    try {
+      const { supabase } = await import('../config/supabase.js');
+      const { data } = await supabase.auth.getUser(authHeader.slice(7));
+      currentUserId = data?.user?.id || null;
+    } catch {
+      currentUserId = null;
+    }
+  }
+
   try {
     const result = await dbPool.query(
       `
       SELECT
-        g.id, g.name, g.type, g.description, g.contact_phone, g.fare_range, g.ubigeo_prov, g.created_at,
+        g.id, g.name, g.type, g.description, g.contact_phone, g.fare_range, g.ubigeo_prov, g.created_by, g.created_at,
         (SELECT COUNT(*)::int FROM public.group_members gm WHERE gm.group_id = g.id) AS members_count,
-        (SELECT COUNT(*)::int FROM public.stops s WHERE s.group_id = g.id AND s.is_active = TRUE) AS stops_count
+        (SELECT COUNT(*)::int FROM public.stops s WHERE s.group_id = g.id AND s.is_active = TRUE) AS stops_count,
+        CASE WHEN $2::uuid IS NOT NULL THEN EXISTS (
+          SELECT 1 FROM public.group_members gm2 WHERE gm2.group_id = g.id AND gm2.user_id = $2::uuid
+        ) ELSE FALSE END AS is_member,
+        CASE WHEN $2::uuid IS NOT NULL THEN (g.created_by = $2::uuid) ELSE FALSE END AS is_creator
       FROM public.groups g
       WHERE g.ubigeo_prov = $1 AND g.is_active = TRUE
-      ORDER BY g.type ASC, g.created_at DESC
-      LIMIT 40;
+      ORDER BY is_member DESC, g.type ASC, g.created_at DESC
+      LIMIT 60;
       `,
-      [ubigeo]
+      [ubigeo, currentUserId]
     );
     res.json({ ubigeo, groups: result.rows });
   } catch (err) {
     console.error('[Provincial Groups GET Error]:', err);
     res.status(500).json({ error: 'Error cargando grupos de la provincia.' });
+  }
+});
+
+// GET /api/enterprise/groups/:id/members — Lista miembros de un grupo
+router.get('/groups/:id/members', requireAuth, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+  const groupId = String(req.params.id || '').trim();
+  try {
+    const result = await dbPool.query(
+      `
+      SELECT gm.user_id, gm.role_in_group, gm.created_at AS joined_at, p.full_name, p.phone
+      FROM public.group_members gm
+      JOIN public.profiles p ON p.id = gm.user_id
+      WHERE gm.group_id = $1
+      ORDER BY gm.created_at ASC
+      LIMIT 100;
+      `,
+      [groupId]
+    );
+    res.json({ members: result.rows });
+  } catch (err) {
+    console.error('[Group Members Error]:', err);
+    res.status(500).json({ error: 'No se pudieron cargar los miembros del grupo.' });
+  }
+});
+
+// DELETE /api/enterprise/groups/:id/leave — Salir de un grupo
+router.delete('/groups/:id/leave', requireAuth, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+  if (!req.user?.id) {
+    res.status(401).json({ error: 'No autorizado' });
+    return;
+  }
+  const groupId = String(req.params.id || '').trim();
+  try {
+    await dbPool.query('DELETE FROM public.group_members WHERE group_id = $1 AND user_id = $2;', [groupId, req.user.id]);
+    res.json({ success: true });
+  } catch (err) {
+    console.error('[Leave Group Error]:', err);
+    res.status(500).json({ error: 'No se pudo salir del grupo.' });
+  }
+});
+
+// DELETE /api/enterprise/groups/:id — Eliminar grupo comunitario (solo creador)
+router.delete('/groups/:id', requireAuth, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+  if (!req.user?.id) {
+    res.status(401).json({ error: 'No autorizado' });
+    return;
+  }
+  const groupId = String(req.params.id || '').trim();
+  try {
+    const chk = await dbPool.query('SELECT created_by FROM public.groups WHERE id = $1 LIMIT 1;', [groupId]);
+    if (chk.rows.length === 0) {
+      res.status(404).json({ error: 'Grupo no encontrado.' });
+      return;
+    }
+    if (chk.rows[0].created_by !== req.user.id) {
+      res.status(403).json({ error: 'Solo el creador puede eliminar este grupo.' });
+      return;
+    }
+    await dbPool.query('DELETE FROM public.group_members WHERE group_id = $1;', [groupId]).catch(() => null);
+    await dbPool.query('DELETE FROM public.group_invitations WHERE group_id = $1;', [groupId]).catch(() => null);
+    await dbPool.query('DELETE FROM public.groups WHERE id = $1;', [groupId]);
+    res.json({ success: true });
+  } catch (err) {
+    console.error('[Delete Group Error]:', err);
+    res.status(500).json({ error: 'No se pudo eliminar el grupo.' });
   }
 });
 

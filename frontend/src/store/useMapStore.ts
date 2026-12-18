@@ -33,6 +33,23 @@ export interface SavedParkingSpot {
   provinceUbigeo: string;
 }
 
+export interface SavedMapPin {
+  id: string;
+  lat: number;
+  lng: number;
+  label: string;
+  kind: 'PERMANENT' | 'TEMPORARY';
+  plusCode: string;
+  provinceUbigeo: string;
+  createdAt: string;
+  expiresAt?: string;
+}
+
+export interface ActiveLiveGroup {
+  id: string;
+  name: string;
+}
+
 export interface CustomMapLayer {
   id: string;
   name: string;
@@ -64,11 +81,17 @@ interface MapStoreState {
   selectedPoint: SelectedMapPoint | null;
   measurePoints: GeoPoint[];
   parkingSpot: SavedParkingSpot | null;
+  savedPins: SavedMapPin[];
+  activeLiveGroup: ActiveLiveGroup | null;
   customLayers: CustomMapLayer[];
 
   // Acciones
   setActiveProvince: (province: PeruProvince, coords?: GeoPoint, source?: 'real' | 'simulated') => void;
   hydrateSavedProvince: () => void;
+  hydrateSavedPins: () => void;
+  addSavedPin: (pin: Omit<SavedMapPin, 'id' | 'plusCode' | 'createdAt' | 'expiresAt'> & { durationMinutes?: number }) => void;
+  removeSavedPin: (id: string) => void;
+  setActiveLiveGroup: (group: ActiveLiveGroup | null) => void;
   clearSkipNextProvinceFly: () => void;
   updateGpsPosition: (lat: number, lng: number, source?: 'real' | 'simulated') => void;
   clearProvinceBanner: () => void;
@@ -118,6 +141,8 @@ export const useMapStore = create<MapStoreState>((set, get) => ({
   selectedPoint: null,
   measurePoints: [],
   parkingSpot: null,
+  savedPins: [],
+  activeLiveGroup: null,
   customLayers: [],
 
   setActiveProvince: (province, coords, source = 'simulated') => {
@@ -184,6 +209,64 @@ export const useMapStore = create<MapStoreState>((set, get) => ({
       // ignorar
     }
   },
+
+  hydrateSavedPins: () => {
+    if (typeof window === 'undefined') return;
+    try {
+      const raw = localStorage.getItem('rutalink_saved_pins_v1');
+      if (!raw) return;
+      const parsed: SavedMapPin[] = JSON.parse(raw);
+      const now = Date.now();
+      const valid = Array.isArray(parsed)
+        ? parsed.filter((p) => !p.expiresAt || new Date(p.expiresAt).getTime() > now)
+        : [];
+      set({ savedPins: valid });
+      localStorage.setItem('rutalink_saved_pins_v1', JSON.stringify(valid));
+    } catch {
+      // ignorar
+    }
+  },
+
+  addSavedPin: ({ lat, lng, label, kind, provinceUbigeo, durationMinutes = 120 }) => {
+    const now = new Date();
+    const newPin: SavedMapPin = {
+      id: `pin_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
+      lat,
+      lng,
+      label: label.trim() || (kind === 'TEMPORARY' ? 'Punto temporal' : 'Lugar guardado'),
+      kind,
+      plusCode: encodePlusCode(lat, lng),
+      provinceUbigeo,
+      createdAt: now.toISOString(),
+      expiresAt:
+        kind === 'TEMPORARY'
+          ? new Date(now.getTime() + durationMinutes * 60 * 1000).toISOString()
+          : undefined,
+    };
+    const next = [newPin, ...get().savedPins].slice(0, 40);
+    if (typeof window !== 'undefined') {
+      try {
+        localStorage.setItem('rutalink_saved_pins_v1', JSON.stringify(next));
+      } catch {
+        // ignorar
+      }
+    }
+    set({ savedPins: next });
+  },
+
+  removeSavedPin: (id) => {
+    const next = get().savedPins.filter((p) => p.id !== id);
+    if (typeof window !== 'undefined') {
+      try {
+        localStorage.setItem('rutalink_saved_pins_v1', JSON.stringify(next));
+      } catch {
+        // ignorar
+      }
+    }
+    set({ savedPins: next });
+  },
+
+  setActiveLiveGroup: (group) => set({ activeLiveGroup: group }),
 
   clearSkipNextProvinceFly: () => set({ skipNextProvinceFly: false }),
 

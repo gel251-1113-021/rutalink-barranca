@@ -26,6 +26,8 @@ export interface LivePresenceItem {
   brandModel?: string;
   vehicleType?: string;
   phone?: string;
+  groupId?: string;
+  groupName?: string;
   lastSeen?: number;
 }
 

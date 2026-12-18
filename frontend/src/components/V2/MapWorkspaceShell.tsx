@@ -118,10 +118,16 @@ export default function MapWorkspaceShell() {
   const selectedPoint = useMapStore((s) => s.selectedPoint);
   const measurePoints = useMapStore((s) => s.measurePoints);
   const parkingSpot = useMapStore((s) => s.parkingSpot);
+  const savedPins = useMapStore((s) => s.savedPins);
+  const activeLiveGroup = useMapStore((s) => s.activeLiveGroup);
   const customLayers = useMapStore((s) => s.customLayers);
 
   const setActiveProvince = useMapStore((s) => s.setActiveProvince);
   const hydrateSavedProvince = useMapStore((s) => s.hydrateSavedProvince);
+  const hydrateSavedPins = useMapStore((s) => s.hydrateSavedPins);
+  const addSavedPin = useMapStore((s) => s.addSavedPin);
+  const removeSavedPin = useMapStore((s) => s.removeSavedPin);
+  const setActiveLiveGroup = useMapStore((s) => s.setActiveLiveGroup);
   const updateGpsPosition = useMapStore((s) => s.updateGpsPosition);
   const clearProvinceBanner = useMapStore((s) => s.clearProvinceBanner);
   const setThemeMode = useMapStore((s) => s.setThemeMode);
@@ -200,6 +206,8 @@ export default function MapWorkspaceShell() {
   const [unreadMessagesCount, setUnreadMessagesCount] = useState(0);
   const [pendingRidesCount, setPendingRidesCount] = useState(0);
   const [rideTargetDriver, setRideTargetDriver] = useState<TargetDriverForRide | null>(null);
+  const [rideInitialOrigin, setRideInitialOrigin] = useState<string | undefined>(undefined);
+  const [pinLabelDraft, setPinLabelDraft] = useState('');
   const [pushBannerPerm, setPushBannerPerm] = useState<'default' | 'granted' | 'denied' | 'unsupported'>('granted');
 
   // Pull-to-refresh táctil desde la franja superior en móviles
@@ -239,6 +247,7 @@ export default function MapWorkspaceShell() {
   // Escuchar Deep-Links desde notificaciones Push del dispositivo (?open=rides | ?open=chat)
   useEffect(() => {
     if (typeof window === 'undefined') return;
+    hydrateSavedPins();
     if ('Notification' in window) {
       setPushBannerPerm(Notification.permission);
     } else {
@@ -1012,16 +1021,132 @@ export default function MapWorkspaceShell() {
                   <span>Lng: {selectedPoint.lng.toFixed(5)}</span>
                 </div>
 
+                <div className="space-y-2">
+                  <input
+                    type="text"
+                    maxLength={60}
+                    value={pinLabelDraft}
+                    onChange={(e) => setPinLabelDraft(e.target.value)}
+                    placeholder={`Nombre del pin (ej. ${selectedPoint.title.slice(0, 24)})`}
+                    className="w-full h-10 px-3 rounded-xl bg-surface border border-line text-sm text-ink"
+                  />
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const lbl = pinLabelDraft.trim() || selectedPoint.title;
+                        addSavedPin({
+                          lat: selectedPoint.lat,
+                          lng: selectedPoint.lng,
+                          label: lbl,
+                          kind: 'PERMANENT',
+                          provinceUbigeo: selectedPoint.provinceUbigeo,
+                        });
+                        setPinLabelDraft('');
+                        toast.success('Lugar guardado', `"${lbl}" quedó fijado en tu mapa.`);
+                      }}
+                      className="h-10 rounded-xl bg-ink text-white text-xs font-semibold flex items-center justify-center gap-1.5"
+                    >
+                      <MapPin className="w-3.5 h-3.5" />
+                      Guardar fijo
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const lbl = pinLabelDraft.trim() || selectedPoint.title;
+                        addSavedPin({
+                          lat: selectedPoint.lat,
+                          lng: selectedPoint.lng,
+                          label: lbl,
+                          kind: 'TEMPORARY',
+                          provinceUbigeo: selectedPoint.provinceUbigeo,
+                          durationMinutes: 120,
+                        });
+                        setPinLabelDraft('');
+                        toast.success('Pin temporal (2h)', `"${lbl}" marcado para recojo o guía.`);
+                      }}
+                      className="h-10 rounded-xl bg-amberway text-white text-xs font-semibold flex items-center justify-center gap-1.5"
+                    >
+                      <Clock className="w-3.5 h-3.5" />
+                      Pin temporal (2h)
+                    </button>
+                  </div>
+                  {!isDriverRole && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const originText = `${pinLabelDraft.trim() || selectedPoint.title} (${selectedPoint.plusCode})`;
+                        setRideInitialOrigin(originText);
+                        setRideTargetDriver(null);
+                        setActiveRidesOpen(true);
+                      }}
+                      className="w-full h-10 rounded-xl bg-brand hover:bg-brand-hover text-white text-xs font-semibold flex items-center justify-center gap-1.5"
+                    >
+                      <Navigation className="w-3.5 h-3.5" />
+                      Pedir recojo en este punto
+                    </button>
+                  )}
+                </div>
+
                 <button
                   type="button"
                   onClick={() => {
                     saveParkingSpot(selectedPoint.lat, selectedPoint.lng, `Estacionado en ${selectedPoint.provinceName}`);
                   }}
-                  className="w-full h-11 rounded-xl bg-surface hover:bg-canvas border border-line text-sm font-semibold text-ink flex items-center justify-center gap-2 transition-colors"
+                  className="w-full h-10 rounded-xl bg-surface hover:bg-canvas border border-line text-xs font-semibold text-ink flex items-center justify-center gap-2 transition-colors"
                 >
                   <ParkingSquare className="w-4 h-4 text-amberway" />
                   Guardar como estacionamiento
                 </button>
+              </div>
+            )}
+
+            {/* Mis lugares marcados (Pines permanentes y temporales) */}
+            {savedPins.length > 0 && (
+              <div className="space-y-2">
+                <div className="text-sm font-semibold text-ink">
+                  Mis lugares marcados ({savedPins.length})
+                </div>
+                <div className="space-y-1.5">
+                  {savedPins.map((pin) => (
+                    <div
+                      key={pin.id}
+                      className="px-3 py-2.5 rounded-xl bg-surface border border-line flex items-center justify-between gap-2"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setFlyToTarget({ lat: pin.lat, lng: pin.lng, zoom: 16.5, ts: Date.now() });
+                          setSelectedPoint({
+                            lat: pin.lat,
+                            lng: pin.lng,
+                            title: pin.label,
+                            subtitle: pin.kind === 'TEMPORARY' ? 'Pin temporal (2h)' : 'Lugar fijo guardado',
+                            plusCode: pin.plusCode,
+                            provinceUbigeo: pin.provinceUbigeo,
+                            provinceName: activeProvince.name,
+                          });
+                          setMobileSheetOpen(false);
+                        }}
+                        className="text-left min-w-0 flex-1"
+                      >
+                        <div className="text-xs font-bold text-ink truncate">
+                          {pin.kind === 'TEMPORARY' ? '⏱ ' : '★ '}
+                          {pin.label}
+                        </div>
+                        <div className="text-[11px] text-muted font-mono">{pin.plusCode}</div>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => removeSavedPin(pin.id)}
+                        aria-label="Eliminar pin"
+                        className="w-8 h-8 rounded-lg hover:bg-subtle flex items-center justify-center text-muted hover:text-red-600 shrink-0"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
               </div>
             )}
 
@@ -2237,6 +2362,32 @@ export default function MapWorkspaceShell() {
           setAuthModalOpen(true);
         }}
         onOpenGroupChat={() => setGroupChatOpen(true)}
+        activeLiveGroupId={activeLiveGroup?.id || null}
+        onActivateGroupRadar={(grp) => {
+          setActiveLiveGroup(grp);
+          const sock = getRealtimeSocket();
+          if (grp) {
+            const baseLat = userGps?.lat ?? activeProvince.center[1];
+            const baseLng = userGps?.lng ?? activeProvince.center[0];
+            sock?.emit('join_group', grp.id);
+            sock?.emit('user_start_broadcast', {
+              userName: profile?.full_name || 'Pasajero',
+              role: isDriverRole ? 'CONDUCTOR' : 'PASAJERO',
+              ubigeo: activeProvince.ubigeo,
+              lat: baseLat,
+              lng: baseLng,
+              phone: profile?.phone || undefined,
+              groupId: grp.id,
+              groupName: grp.name,
+            });
+            setIsBroadcastingLive(true);
+            toast.success('Radar de grupo activo', `Todos en "${grp.name}" ven tu avatar en vivo en el mapa.`);
+          } else {
+            sock?.emit('user_stop_broadcast');
+            setIsBroadcastingLive(false);
+            toast.info('Radar de grupo detenido', 'Dejaste de compartir tu avatar en vivo.');
+          }
+        }}
       />
       {viewedDriverCabin && (() => {
         const liveFreshCabin =
@@ -2379,9 +2530,11 @@ export default function MapWorkspaceShell() {
         onClose={() => {
           setActiveRidesOpen(false);
           setRideTargetDriver(null);
+          setRideInitialOrigin(undefined);
         }}
         isDriver={isDriverRole || isAdminOrDispatcher}
         targetDriver={rideTargetDriver}
+        initialOrigin={rideInitialOrigin}
         onOpenDirectChat={(target) => {
           setDirectChatTarget(target);
           setGroupChatOpen(true);

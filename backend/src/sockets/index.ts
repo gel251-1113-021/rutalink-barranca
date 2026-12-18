@@ -23,6 +23,8 @@ export interface LiveUserPresence {
   brandModel?: string;
   vehicleType?: string;
   phone?: string;
+  groupId?: string;
+  groupName?: string;
   socketId: string;
   lastSeen: number;
 }
@@ -117,6 +119,8 @@ export function initializeSockets(io: SocketIOServer): void {
         brandModel?: string;
         vehicleType?: string;
         phone?: string;
+        groupId?: string;
+        groupName?: string;
       }) => {
         if (!authUserId || isNaN(presence.lat) || isNaN(presence.lng)) return;
         const ubigeo =
@@ -132,13 +136,16 @@ export function initializeSockets(io: SocketIOServer): void {
           lastSeen: Date.now(),
         };
         liveUsersPresence.set(authUserId, record);
+        if (record.groupId) {
+          socket.join(`group_${record.groupId}`);
+        }
         io.to(`province_${ubigeo}`).emit('user_presence_updated', getProvincePresence(ubigeo));
       }
     );
 
     socket.on(
       'user_update_coords',
-      (data: { lat: number; lng: number; heading?: number; ubigeo?: string; driverStatus?: 'DISPONIBLE' | 'PAUSA' }) => {
+      (data: { lat: number; lng: number; heading?: number; ubigeo?: string; driverStatus?: 'DISPONIBLE' | 'PAUSA'; groupId?: string; groupName?: string }) => {
         if (!authUserId || isNaN(data.lat) || isNaN(data.lng)) return;
         const existing = liveUsersPresence.get(authUserId);
         if (!existing) return;
@@ -152,6 +159,8 @@ export function initializeSockets(io: SocketIOServer): void {
         existing.ubigeo = nextUbigeo;
         if (data.heading !== undefined) existing.heading = data.heading;
         if (data.driverStatus) existing.driverStatus = data.driverStatus;
+        if (data.groupId !== undefined) existing.groupId = data.groupId;
+        if (data.groupName !== undefined) existing.groupName = data.groupName;
         existing.lastSeen = Date.now();
         liveUsersPresence.set(authUserId, existing);
 

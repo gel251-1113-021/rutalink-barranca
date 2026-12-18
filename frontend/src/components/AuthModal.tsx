@@ -70,6 +70,8 @@ export default function AuthModal({ isOpen, onClose, onDriverRegistered }: AuthM
   const [showPassword, setShowPassword] = useState(false);
 
   const [registerStep, setRegisterStep] = useState<'form' | 'otp'>('form');
+  const [recoveryStep, setRecoveryStep] = useState<'email' | 'otp'>('email');
+  const [newPassword, setNewPassword] = useState('');
   const [otpCode, setOtpCode] = useState('');
   const [resendCooldown, setResendCooldown] = useState(0);
   const [loading, setLoading] = useState(false);
@@ -203,18 +205,70 @@ export default function AuthModal({ isOpen, onClose, onDriverRegistered }: AuthM
 
   const handleRecovery = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!email.trim()) {
+    const cleanEmail = email.trim().toLowerCase();
+    if (!cleanEmail) {
       toast.error('Falta tu correo', 'Ingresa el correo registrado.');
       return;
     }
     setLoading(true);
     try {
-      const res = await resetPassword(email.trim());
-      if (res.error) {
-        toast.error('Error al recuperar', res.error);
+      const res = await fetch(`${API_URL}/api/auth/password/request-reset`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: cleanEmail }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        toast.error('Error al recuperar', data.error || 'No se pudo enviar el código.');
+        if (data.cooldownRemaining) setResendCooldown(data.cooldownRemaining);
       } else {
-        toast.success('Enlace enviado', 'Revisa tu correo para restablecer tu contraseña.');
+        setResendCooldown(data.cooldownSeconds || 45);
+        setOtpCode('');
+        setNewPassword('');
+        setRecoveryStep('otp');
+        toast.success('Código enviado', `Revisa tu bandeja en ${cleanEmail}.`);
       }
+    } catch {
+      toast.error('Error de conexión', 'No se pudo contactar al servidor.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleConfirmRecoveryOtp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!/^\d{6}$/.test(otpCode.trim())) {
+      toast.error('Código inválido', 'Ingresa los 6 dígitos enviados a tu correo.');
+      return;
+    }
+    if (newPassword.length < 6) {
+      toast.error('Contraseña corta', 'La nueva contraseña debe tener al menos 6 caracteres.');
+      return;
+    }
+    setLoading(true);
+    try {
+      const res = await fetch(`${API_URL}/api/auth/password/confirm-reset`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: email.trim().toLowerCase(),
+          code: otpCode.trim(),
+          newPassword,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        toast.error('No se pudo restablecer', data.error || 'Verifica tu código e intenta nuevamente.');
+      } else {
+        toast.success('¡Contraseña actualizada!', 'Ahora inicia sesión con tu nueva contraseña.');
+        setPassword(newPassword);
+        setRecoveryStep('email');
+        setOtpCode('');
+        setNewPassword('');
+        setTab('login');
+      }
+    } catch {
+      toast.error('Error de conexión', 'No se pudo contactar al servidor.');
     } finally {
       setLoading(false);
     }
@@ -552,10 +606,10 @@ export default function AuthModal({ isOpen, onClose, onDriverRegistered }: AuthM
             </form>
           )}
 
-          {tab === 'recovery' && (
+          {tab === 'recovery' && recoveryStep === 'email' && (
             <form onSubmit={handleRecovery} className="space-y-4">
               <p className="text-sm text-muted leading-relaxed">
-                Ingresa tu correo electrónico y te enviaremos un enlace seguro para restablecer tu contraseña.
+                Ingresa tu correo electrónico y te enviaremos un código seguro de 6 dígitos desde <span className="font-mono text-xs">no-reply@rutalink.app</span> para crear una nueva contraseña.
               </p>
               <div className="relative">
                 <KeyRound className="w-5 h-5 text-muted absolute left-3.5 top-1/2 -translate-y-1/2" />
@@ -573,7 +627,7 @@ export default function AuthModal({ isOpen, onClose, onDriverRegistered }: AuthM
                 disabled={loading}
                 className="w-full h-12 rounded-xl bg-brand hover:bg-brand-hover text-white text-base font-semibold disabled:opacity-60"
               >
-                {loading ? 'Enviando…' : 'Enviar enlace de recuperación'}
+                {loading ? 'Enviando código…' : 'Enviar código de recuperación'}
               </button>
               <button
                 type="button"
@@ -582,6 +636,78 @@ export default function AuthModal({ isOpen, onClose, onDriverRegistered }: AuthM
               >
                 Volver a iniciar sesión
               </button>
+            </form>
+          )}
+
+          {tab === 'recovery' && recoveryStep === 'otp' && (
+            <form onSubmit={handleConfirmRecoveryOtp} className="space-y-4">
+              <div className="p-4 rounded-xl bg-subtle/60 border border-line flex items-start gap-3">
+                <ShieldCheck className="w-6 h-6 text-brand shrink-0 mt-0.5" />
+                <div className="text-sm text-ink leading-relaxed">
+                  Ingresa el código de 6 dígitos enviado a <strong>{email}</strong> y escribe tu nueva contraseña.
+                </div>
+              </div>
+              <div className="space-y-1.5">
+                <label className="block text-sm font-semibold text-ink">Código de 6 dígitos</label>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  maxLength={6}
+                  required
+                  value={otpCode}
+                  onChange={(e) => setOtpCode(e.target.value.replace(/\D/g, ''))}
+                  placeholder="000000"
+                  className="w-full h-13 px-4 rounded-xl bg-subtle/60 border border-line font-mono text-2xl font-bold tracking-[0.4em] text-center text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand"
+                  autoFocus
+                />
+              </div>
+              <div className="space-y-1.5">
+                <label className="block text-sm font-semibold text-ink">Nueva contraseña</label>
+                <div className="relative">
+                  <Lock className="w-5 h-5 text-muted absolute left-3.5 top-1/2 -translate-y-1/2" />
+                  <input
+                    type={showPassword ? 'text' : 'password'}
+                    required
+                    minLength={6}
+                    value={newPassword}
+                    onChange={(e) => setNewPassword(e.target.value)}
+                    placeholder="Mínimo 6 caracteres"
+                    className="w-full h-12 pl-11 pr-12 rounded-xl bg-subtle/60 border border-line text-base text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword(!showPassword)}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 w-9 h-9 rounded-lg flex items-center justify-center text-muted hover:text-ink"
+                  >
+                    {showPassword ? <EyeOff className="w-5 h-5" /> : <Eye className="w-5 h-5" />}
+                  </button>
+                </div>
+              </div>
+              <button
+                type="submit"
+                disabled={loading || otpCode.length !== 6 || newPassword.length < 6}
+                className="w-full h-12 rounded-xl bg-brand hover:bg-brand-hover text-white text-base font-semibold disabled:opacity-50"
+              >
+                {loading ? 'Guardando…' : 'Cambiar contraseña'}
+              </button>
+              <div className="flex items-center justify-between pt-1">
+                <button
+                  type="button"
+                  onClick={() => setRecoveryStep('email')}
+                  className="text-sm font-semibold text-muted hover:text-ink flex items-center gap-1"
+                >
+                  <ArrowLeft className="w-4 h-4" />
+                  Cambiar correo
+                </button>
+                <button
+                  type="button"
+                  disabled={resendCooldown > 0 || loading}
+                  onClick={(e) => handleRecovery(e as unknown as React.FormEvent)}
+                  className="text-sm font-semibold text-brand hover:underline disabled:opacity-50"
+                >
+                  {resendCooldown > 0 ? `Reenviar en ${resendCooldown}s` : 'Reenviar código'}
+                </button>
+              </div>
             </form>
           )}
         </div>

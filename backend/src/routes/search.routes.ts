@@ -1,12 +1,13 @@
 import { Router, Response } from 'express';
 import { dbPool } from '../config/db.js';
 import { ProvinceRequest } from '../middleware/province.js';
+import { BARRANCA_CURATED_PLACES } from '../data/barrancaPlaces.js';
 
 const router = Router();
 
 interface SearchItem {
   id: string;
-  source: 'PARADERO' | 'PHOTON' | 'NOMINATIM';
+  source: 'PARADERO' | 'CATALOGO' | 'OVERPASS' | 'PHOTON' | 'NOMINATIM';
   title: string;
   subtitle: string;
   category: string;
@@ -14,6 +15,33 @@ interface SearchItem {
   lng: number;
   distanceMeters?: number;
 }
+
+const overpassCache = new Map<string, { ts: number; items: SearchItem[] }>();
+
+function normalizeText(str: string): string {
+  return str
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim();
+}
+
+const CATEGORY_OSM_FILTERS: Array<{ triggers: string[]; osmFilters: string[]; label: string }> = [
+  { triggers: ['iglesia', 'parroquia', 'templo', 'capilla'], osmFilters: ['["amenity"="place_of_worship"]'], label: 'Iglesia' },
+  { triggers: ['panaderia', 'pasteleria', 'pan'], osmFilters: ['["shop"="bakery"]'], label: 'Panadería' },
+  { triggers: ['restaurante', 'comida', 'cevicheria', 'polleria', 'chifa', 'almuerzo'], osmFilters: ['["amenity"="restaurant"]', '["amenity"="fast_food"]'], label: 'Restaurante' },
+  { triggers: ['campestre', 'recreo', 'piscina', 'campo'], osmFilters: ['["leisure"="resort"]', '["leisure"="swimming_pool"]', '["tourism"="camp_site"]', '["amenity"="restaurant"]["name"~"campestre|recreo",i]'], label: 'Campestre / Recreo' },
+  { triggers: ['farmacia', 'botica', 'inkafarma', 'mifarma'], osmFilters: ['["amenity"="pharmacy"]'], label: 'Farmacia' },
+  { triggers: ['hospital', 'clinica', 'posta', 'salud', 'essalud'], osmFilters: ['["amenity"="hospital"]', '["amenity"="clinic"]'], label: 'Salud' },
+  { triggers: ['colegio', 'escuela', 'universidad', 'instituto', 'unab'], osmFilters: ['["amenity"="school"]', '["amenity"="university"]', '["amenity"="college"]'], label: 'Educación' },
+  { triggers: ['grifo', 'gasolina', 'combustible'], osmFilters: ['["amenity"="fuel"]'], label: 'Grifo' },
+  { triggers: ['banco', 'cajero', 'bcp', 'bbva', 'interbank', 'nacion'], osmFilters: ['["amenity"="bank"]', '["amenity"="atm"]'], label: 'Banco' },
+  { triggers: ['hotel', 'hospedaje', 'hostal'], osmFilters: ['["tourism"="hotel"]', '["tourism"="hostel"]', '["tourism"="guest_house"]'], label: 'Hospedaje' },
+  { triggers: ['mercado', 'supermercado', 'tienda', 'bodega'], osmFilters: ['["amenity"="marketplace"]', '["shop"="supermarket"]'], label: 'Mercado' },
+  { triggers: ['parque', 'plaza'], osmFilters: ['["leisure"="park"]'], label: 'Parque / Plaza' },
+  { triggers: ['cafe', 'cafeteria'], osmFilters: ['["amenity"="cafe"]'], label: 'Cafetería' },
+  { triggers: ['comisaria', 'policia', 'pnp'], osmFilters: ['["amenity"="police"]'], label: 'Comisaría' },
+];
 
 function haversineMeters(lat1: number, lng1: number, lat2: number, lng2: number): number {
   const R = 6371008.8;
@@ -95,6 +123,107 @@ router.get('/', async (req: ProvinceRequest, res: Response): Promise<void> => {
     }
   } catch (err) {
     console.warn('[Search Level 1 PostGIS Warning]:', err);
+  }
+
+  // NIVEL 1B: Catálogo curado de toda la Provincia de Barranca (UBIGEO 1502) — respuesta instantánea
+  const qNorm = normalizeText(q);
+  if (ubigeo === '1502') {
+    for (const p of BARRANCA_CURATED_PLACES) {
+      const hay = normalizeText(`${p.title} ${p.subtitle} ${p.category} ${p.district} ${p.keywords.join(' ')}`);
+      const tokens = qNorm.split(/\s+/).filter((t) => t.length >= 2);
+      const matched = tokens.length > 0 && tokens.every((t) => hay.includes(t));
+      if (matched) {
+        results.push({
+          id: p.id,
+          source: 'CATALOGO',
+          title: p.title,
+          subtitle: `${p.subtitle} · ${p.district}`,
+          category: p.category,
+          lat: p.lat,
+          lng: p.lng,
+          distanceMeters:
+            Number.isFinite(refLat) && Number.isFinite(refLng)
+              ? haversineMeters(refLat, refLng, p.lat, p.lng)
+              : undefined,
+        });
+      }
+    }
+  }
+
+  // NIVEL 1C: Overpass OSM en vivo por categoría dentro del bbox provincial (iglesias, panaderías, restaurantes, etc.)
+  const matchedCat = CATEGORY_OSM_FILTERS.find((c) => c.triggers.some((t) => qNorm.includes(t)));
+  if (matchedCat) {
+    const bboxParts = bboxStr.split(',').map(Number);
+    // Overpass bbox es south,west,north,east (minLat,minLng,maxLat,maxLng)
+    const ovBbox =
+      ubigeo === '1502'
+        ? '-10.92,-77.95,-10.55,-77.45'
+        : bboxParts.length === 4 && bboxParts.every(Number.isFinite)
+        ? `${bboxParts[1]},${bboxParts[0]},${bboxParts[3]},${bboxParts[2]}`
+        : null;
+
+    if (ovBbox) {
+      const cacheKey = `${ubigeo}:${matchedCat.label}`;
+      const cached = overpassCache.get(cacheKey);
+      if (cached && Date.now() - cached.ts < 10 * 60 * 1000) {
+        for (const it of cached.items) {
+          results.push({
+            ...it,
+            distanceMeters:
+              Number.isFinite(refLat) && Number.isFinite(refLng)
+                ? haversineMeters(refLat, refLng, it.lat, it.lng)
+                : undefined,
+          });
+        }
+      } else {
+        try {
+          const unionBody = matchedCat.osmFilters
+            .map((f) => `node${f}(${ovBbox});way${f}(${ovBbox});`)
+            .join('');
+          const ovQuery = `[out:json][timeout:6];(${unionBody});out center 25;`;
+          const ovRes = await fetch('https://overpass-api.de/api/interpreter', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/x-www-form-urlencoded',
+              'User-Agent': 'RutaLinkPeru/2.0 (rutalink.app)',
+            },
+            body: `data=${encodeURIComponent(ovQuery)}`,
+            signal: AbortSignal.timeout(4500),
+          });
+          if (ovRes.ok) {
+            const ovJson: any = await ovRes.json();
+            const ovItems: SearchItem[] = [];
+            for (const el of ovJson?.elements || []) {
+              const lat = Number(el.lat ?? el.center?.lat);
+              const lng = Number(el.lon ?? el.center?.lon);
+              if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue;
+              const tags = el.tags || {};
+              const title = tags.name || tags.brand || matchedCat.label;
+              const sub = [tags['addr:street'], tags['addr:district'] || tags['addr:city'] || provinceName || 'Barranca']
+                .filter(Boolean)
+                .join(', ');
+              ovItems.push({
+                id: `ov_${el.type}_${el.id}`,
+                source: 'OVERPASS',
+                title,
+                subtitle: sub || matchedCat.label,
+                category: matchedCat.label,
+                lat,
+                lng,
+                distanceMeters:
+                  Number.isFinite(refLat) && Number.isFinite(refLng)
+                    ? haversineMeters(refLat, refLng, lat, lng)
+                    : undefined,
+              });
+            }
+            overpassCache.set(cacheKey, { ts: Date.now(), items: ovItems });
+            results.push(...ovItems);
+          }
+        } catch {
+          // Fallback silencioso a Photon y Nominatim
+        }
+      }
+    }
   }
 
   // NIVEL 2: Photon Autocomplete con bias geográfico provincial
@@ -213,14 +342,16 @@ router.get('/', async (req: ProvinceRequest, res: Response): Promise<void> => {
     if (!duplicate) deduped.push(item);
   }
 
-  // Prioridad: Paraderos demarcados locales primero, luego orden por cercanía real
+  // Prioridad: Paraderos demarcados locales primero, luego Catálogo, luego cercanía real
   deduped.sort((a, b) => {
-    if (a.source === 'PARADERO' && b.source !== 'PARADERO') return -1;
-    if (b.source === 'PARADERO' && a.source !== 'PARADERO') return 1;
+    const rank = (s: SearchItem['source']) =>
+      s === 'PARADERO' ? 0 : s === 'CATALOGO' ? 1 : s === 'OVERPASS' ? 2 : 3;
+    const diff = rank(a.source) - rank(b.source);
+    if (diff !== 0) return diff;
     return (a.distanceMeters ?? 999999) - (b.distanceMeters ?? 999999);
   });
 
-  res.json({ ubigeo, results: deduped.slice(0, 10) });
+  res.json({ ubigeo, results: deduped.slice(0, 20) });
 });
 
 /**

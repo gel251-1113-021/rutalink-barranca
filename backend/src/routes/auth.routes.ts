@@ -46,6 +46,15 @@ router.post('/otp/send', async (req: Request, res: Response): Promise<void> => {
       return;
     }
 
+    // Si el propósito es registro nuevo, verificar antes de enviar OTP si el correo ya existe
+    if (String(purpose) === 'register') {
+      const existing = await dbPool.query('SELECT id FROM public.profiles WHERE lower(email) = $1 LIMIT 1;', [cleanEmail]);
+      if (existing.rows.length > 0) {
+        res.status(409).json({ error: 'Este correo ya se encuentra registrado. Inicia sesión o recupera tu contraseña.' });
+        return;
+      }
+    }
+
     const now = Date.now();
     const lastSent = rateLimitStore.get(cleanEmail) || 0;
     const diffSeconds = Math.floor((now - lastSent) / 1000);
@@ -107,6 +116,121 @@ router.post('/otp/verify', (req: Request, res: Response): void => {
   }
 
   res.json({ success: true, verified: true });
+});
+
+// POST /api/auth/password/request-reset — Recuperación real vía OTP de 6 dígitos por Resend (sin límite SMTP de Supabase)
+router.post('/password/request-reset', async (req: Request, res: Response): Promise<void> => {
+  try {
+    const cleanEmail = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      res.status(400).json({ error: 'Ingresa un correo electrónico válido.' });
+      return;
+    }
+
+    const now = Date.now();
+    const key = `reset:${cleanEmail}`;
+    const lastSent = rateLimitStore.get(key) || 0;
+    const diffSeconds = Math.floor((now - lastSent) / 1000);
+    if (diffSeconds < 45) {
+      res.status(429).json({
+        error: `Espera ${45 - diffSeconds} segundos antes de pedir otro código.`,
+        cooldownRemaining: 45 - diffSeconds,
+      });
+      return;
+    }
+
+    const userRes = await dbPool.query(
+      'SELECT id FROM public.profiles WHERE lower(email) = $1 LIMIT 1;',
+      [cleanEmail]
+    );
+    if (userRes.rows.length === 0) {
+      res.status(404).json({ error: 'No existe una cuenta registrada con ese correo electrónico.' });
+      return;
+    }
+
+    const generatedCode = crypto.randomInt(100000, 999999).toString();
+    otpStore.set(key, {
+      code: generatedCode,
+      expiresAt: now + 10 * 60 * 1000,
+      attempts: 0,
+      purpose: 'password_reset',
+    });
+    rateLimitStore.set(key, now);
+
+    const sent = await EmailService.sendOtpEmail(cleanEmail, generatedCode, 'password_reset');
+    if (!sent) {
+      res.status(502).json({ error: 'No se pudo entregar el correo de recuperación. Verifica tu dirección e intenta nuevamente.' });
+      return;
+    }
+
+    res.json({
+      success: true,
+      message: `Enviamos un código de recuperación de 6 dígitos a ${cleanEmail}.`,
+      cooldownSeconds: 45,
+    });
+  } catch (err) {
+    console.error('[Password Request Reset Error]:', err);
+    res.status(500).json({ error: 'Error al iniciar recuperación de contraseña.' });
+  }
+});
+
+// POST /api/auth/password/confirm-reset — Verifica OTP y actualiza contraseña directamente con Supabase Admin
+router.post('/password/confirm-reset', async (req: Request, res: Response): Promise<void> => {
+  const schema = z.object({
+    email: z.string().email(),
+    code: z.string().regex(/^\d{6}$/),
+    newPassword: z.string().min(6).max(128),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Ingresa tu correo, el código de 6 dígitos y una nueva contraseña (mínimo 6 caracteres).' });
+    return;
+  }
+
+  const cleanEmail = parsed.data.email.trim().toLowerCase();
+  const key = `reset:${cleanEmail}`;
+  const entry = otpStore.get(key);
+
+  if (!entry || Date.now() > entry.expiresAt) {
+    res.status(400).json({ error: 'El código de recuperación expiró o no existe. Solicita uno nuevo.' });
+    return;
+  }
+  if (entry.attempts >= 5) {
+    otpStore.delete(key);
+    res.status(429).json({ error: 'Demasiados intentos fallidos. Solicita un nuevo código.' });
+    return;
+  }
+  if (entry.code !== parsed.data.code.trim()) {
+    entry.attempts += 1;
+    res.status(400).json({ error: 'Código de recuperación incorrecto.' });
+    return;
+  }
+
+  try {
+    const userRes = await dbPool.query(
+      'SELECT id FROM public.profiles WHERE lower(email) = $1 LIMIT 1;',
+      [cleanEmail]
+    );
+    const userId = userRes.rows[0]?.id;
+    if (!userId) {
+      res.status(404).json({ error: 'Usuario no encontrado.' });
+      return;
+    }
+
+    const { error } = await supabaseAdmin.auth.admin.updateUserById(userId, {
+      password: parsed.data.newPassword,
+    });
+    if (error) {
+      res.status(500).json({ error: error.message });
+      return;
+    }
+
+    otpStore.delete(key);
+    res.json({ success: true, message: 'Contraseña actualizada correctamente. Ya puedes iniciar sesión.' });
+  } catch (err) {
+    console.error('[Password Confirm Reset Error]:', err);
+    res.status(500).json({ error: 'No se pudo restablecer la contraseña.' });
+  }
 });
 
 // POST /api/auth/register-direct — Registro profesional con reglas estrictas por rol

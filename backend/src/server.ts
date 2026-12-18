@@ -5,16 +5,9 @@ import cors from 'cors';
 import helmet from 'helmet';
 import dotenv from 'dotenv';
 import authRoutes from './routes/auth.routes.js';
-import publicRoutes from './routes/public.routes.js';
-import dispatcherRoutes from './routes/dispatcher.routes.js';
 import groupRoutes from './routes/group.routes.js';
 import vehicleRoutes from './routes/vehicle.routes.js';
-import routesRoutes from './routes/routes.routes.js';
-import tripsRoutes from './routes/trips.routes.js';
-import smsRoutes from './routes/sms.routes.js';
-import analyticsRoutes from './routes/analytics.routes.js';
 import chatRoutes from './routes/chat.routes.js';
-import dropoffRoutes from './routes/dropoff.routes.js';
 import driverRoutes from './routes/driver.routes.js';
 import pushRoutes from './routes/push.routes.js';
 import reportsRoutes from './routes/reports.routes.js';
@@ -100,7 +93,7 @@ app.get('/api/health', handleHealth);
 // Contexto provincial dinámico (X-Province-Id / ?ubigeo=) en toda la API
 app.use('/api', attachProvinceContext);
 
-// Rutas API
+// Rutas API activas
 app.use('/api/auth', authRoutes);
 app.use('/api/push', pushRoutes);
 app.use('/api/reports', reportsRoutes);
@@ -108,16 +101,9 @@ app.use('/api/search', searchRoutes);
 app.use('/api/stops', stopsRoutes);
 app.use('/api/enterprise', enterpriseRoutes);
 app.use('/api/rides', ridesRoutes);
-app.use('/api', publicRoutes);
-app.use('/api/dispatcher', dispatcherRoutes);
 app.use('/api/groups', groupRoutes);
 app.use('/api/vehicles', vehicleRoutes);
-app.use('/api/routes', routesRoutes);
-app.use('/api/trips', tripsRoutes);
-app.use('/api/sms', smsRoutes);
-app.use('/api/analytics', analyticsRoutes);
 app.use('/api/chat', chatRoutes);
-app.use('/api/dropoffs', dropoffRoutes);
 app.use('/api/driver', driverRoutes);
 
 // Manejador global de errores

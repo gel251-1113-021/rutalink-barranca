@@ -190,6 +190,8 @@ export default function PeruMapEngine({
   const selectedPoint = useMapStore((s) => s.selectedPoint);
   const measurePoints = useMapStore((s) => s.measurePoints);
   const parkingSpot = useMapStore((s) => s.parkingSpot);
+  const savedPins = useMapStore((s) => s.savedPins);
+  const activeLiveGroup = useMapStore((s) => s.activeLiveGroup);
   const customLayers = useMapStore((s) => s.customLayers);
   const setSelectedPoint = useMapStore((s) => s.setSelectedPoint);
   const addMeasurePoint = useMapStore((s) => s.addMeasurePoint);
@@ -502,6 +504,35 @@ export default function PeruMapEngine({
       markersRef.current.push(marker);
     }
 
+    // Pines permanentes y temporales guardados por el usuario (estilo Google Maps)
+    savedPins.forEach((pin) => {
+      if (!Number.isFinite(pin.lat) || !Number.isFinite(pin.lng)) return;
+      const isTemp = pin.kind === 'TEMPORARY';
+      const el = document.createElement('button');
+      el.type = 'button';
+      el.className = isTemp
+        ? 'px-2.5 py-1 rounded-full bg-[#D97706] text-white border-2 border-white shadow-lg text-xs font-bold whitespace-nowrap hover:scale-105 transition-transform'
+        : 'px-2.5 py-1 rounded-full bg-[#111827] text-white border-2 border-white shadow-lg text-xs font-bold whitespace-nowrap hover:scale-105 transition-transform';
+      el.textContent = `${isTemp ? '⏱' : '★'} ${pin.label}`;
+      el.title = isTemp ? `Pin temporal · ${pin.plusCode}` : `Lugar guardado · ${pin.plusCode}`;
+      el.onclick = (ev) => {
+        ev.stopPropagation();
+        setSelectedPoint({
+          lat: pin.lat,
+          lng: pin.lng,
+          title: pin.label,
+          subtitle: isTemp ? 'Pin temporal de recojo / guía' : 'Lugar permanente guardado',
+          plusCode: pin.plusCode,
+          provinceUbigeo: pin.provinceUbigeo,
+          provinceName: activeProvince.name,
+        });
+      };
+      const marker = new maplibregl.Marker({ element: el })
+        .setLngLat([pin.lng, pin.lat])
+        .addTo(map);
+      markersRef.current.push(marker);
+    });
+
     // Vértices de medición
     measurePoints.forEach((pt, idx) => {
       const el = document.createElement('div');
@@ -554,17 +585,20 @@ export default function PeruMapEngine({
       });
     }
 
-    // Usuarios transmitiendo GPS en tiempo real (Verde = disponible, Rojo = lleno)
+    // Usuarios transmitiendo GPS en tiempo real (Verde = conductor disponible, Rojo = lleno, Morado = compañero de grupo, Ámbar = pasajero)
     liveUsers.forEach((lu) => {
       if (!Number.isFinite(lu.lat) || !Number.isFinite(lu.lng)) return;
       const isDriver = lu.role === 'CONDUCTOR';
       const isFull = isDriver && (lu.driverStatus === 'LLENO' || lu.freeSeats === 0);
+      const isGroupMate = Boolean(lu.groupId && activeLiveGroup && lu.groupId === activeLiveGroup.id);
       const el = document.createElement('button');
       el.type = 'button';
       el.className = isDriver
         ? isFull
           ? 'px-3 py-1.5 rounded-full bg-[#DC2626] text-white border-2 border-white shadow-lg text-xs font-bold whitespace-nowrap ring-4 ring-[#DC2626]/25 cursor-pointer hover:scale-105 transition-transform'
           : 'px-3 py-1.5 rounded-full bg-[#0D7A5F] text-white border-2 border-white shadow-lg text-xs font-bold whitespace-nowrap ring-4 ring-[#0D7A5F]/25 cursor-pointer hover:scale-105 transition-transform'
+        : isGroupMate
+        ? 'px-3 py-1.5 rounded-full bg-[#4F46E5] text-white border-2 border-white shadow-lg text-xs font-bold whitespace-nowrap ring-4 ring-[#4F46E5]/30 cursor-pointer hover:scale-105 transition-transform'
         : 'px-3 py-1.5 rounded-full bg-[#D97706] text-white border-2 border-white shadow-lg text-xs font-bold whitespace-nowrap ring-4 ring-[#D97706]/25 cursor-pointer hover:scale-105 transition-transform';
       const seatBadge =
         isDriver && lu.totalSeats !== undefined
@@ -572,9 +606,10 @@ export default function PeruMapEngine({
             ? ' · LLENO'
             : ` · ${lu.freeSeats ?? 0}/${lu.totalSeats}`
           : '';
+      const groupTag = !isDriver && lu.groupName ? ` [${lu.groupName.slice(0, 12)}]` : '';
       el.textContent = isDriver
         ? `● ${lu.plate || lu.userName.split(' ')[0]}${seatBadge}`
-        : `● ${lu.userName.split(' ')[0]}`;
+        : `● ${lu.userName.split(' ')[0]}${groupTag}`;
       el.onclick = (ev) => {
         ev.stopPropagation();
         onSelectLiveUser?.(lu);
@@ -626,6 +661,8 @@ export default function PeruMapEngine({
     userGps,
     selectedPoint,
     parkingSpot,
+    savedPins,
+    activeLiveGroup,
     measurePoints,
     stops,
     vehicles,

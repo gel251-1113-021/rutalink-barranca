@@ -12,10 +12,15 @@ import {
   RefreshCw,
   PawPrint,
   Package,
+  Play,
+  CheckCircle2,
+  XCircle,
+  MailCheck,
 } from 'lucide-react';
 import { useMapStore } from '../../store/useMapStore';
 import { supabase } from '../../lib/supabase';
 import { toast } from '../../store/useToastStore';
+import { getRealtimeSocket } from '../../lib/realtimeClient';
 
 export interface TargetDriverForRide {
   driverId: string;
@@ -32,6 +37,7 @@ interface ActiveRidesModalProps {
   isDriver?: boolean;
   targetDriver?: TargetDriverForRide | null;
   initialTab?: 'new' | 'passenger' | 'driver';
+  initialOrigin?: string;
   onOpenDirectChat?: (target: { userId: string; userName: string }) => void;
 }
 
@@ -50,6 +56,7 @@ export default function ActiveRidesModal({
   isDriver = false,
   targetDriver = null,
   initialTab,
+  initialOrigin,
   onOpenDirectChat,
 }: ActiveRidesModalProps) {
   const activeProvince = useMapStore((s) => s.activeProvince);
@@ -71,6 +78,8 @@ export default function ActiveRidesModal({
   const [loading, setLoading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [counterPrices, setCounterPrices] = useState<Record<string, string>>({});
+  const [pinInputs, setPinInputs] = useState<Record<string, string>>({});
+  const [busyRideId, setBusyRideId] = useState<string | null>(null);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -83,11 +92,13 @@ export default function ActiveRidesModal({
     } else {
       setTab('new');
     }
-
+    if (initialOrigin) {
+      setOrigin(initialOrigin);
+    }
     if (targetDriver) {
       setFare(String(requestType === 'ASIENTO' ? targetDriver.baseFare ?? 3 : targetDriver.expressFare ?? 8));
     }
-  }, [isOpen, initialTab, targetDriver, isDriver, requestType]);
+  }, [isOpen, initialTab, initialOrigin, targetDriver, isDriver, requestType]);
 
   const loadRides = useCallback(async () => {
     setLoading(true);
@@ -112,7 +123,21 @@ export default function ActiveRidesModal({
   }, [activeProvince.ubigeo]);
 
   useEffect(() => {
-    if (isOpen) loadRides();
+    if (!isOpen) return;
+    loadRides();
+    const sock = getRealtimeSocket();
+    if (!sock) return;
+    const refresh = () => {
+      loadRides();
+    };
+    sock.on('ride_request_incoming', refresh);
+    sock.on('ride_response_received', refresh);
+    sock.on('ride_status_updated', refresh);
+    return () => {
+      sock.off('ride_request_incoming', refresh);
+      sock.off('ride_response_received', refresh);
+      sock.off('ride_status_updated', refresh);
+    };
   }, [isOpen, loadRides]);
 
   if (!isOpen) return null;
@@ -206,13 +231,100 @@ export default function ActiveRidesModal({
     const { data } = await supabase.auth.getSession();
     const token = data.session?.access_token;
     if (!token) return;
-    const res = await fetch(`${API_URL}/api/rides/${encodeURIComponent(rideId)}/cancel`, {
-      method: 'PATCH',
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    if (res.ok) {
-      toast.info('Solicitud cancelada', 'Tu pedido fue cancelado correctamente.');
-      await loadRides();
+    setBusyRideId(rideId);
+    try {
+      const res = await fetch(`${API_URL}/api/rides/${encodeURIComponent(rideId)}/cancel`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ reason: isDriver ? 'Cancelado por el conductor' : 'Cancelado por el pasajero' }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (res.ok) {
+        toast.info('Carrera cancelada', 'Se notificó automáticamente a la otra parte.');
+        await loadRides();
+      } else {
+        toast.error('No se pudo cancelar', json.error || 'Intenta nuevamente.');
+      }
+    } finally {
+      setBusyRideId(null);
+    }
+  };
+
+  const handlePassengerAcceptCounter = async (rideId: string) => {
+    const { data } = await supabase.auth.getSession();
+    const token = data.session?.access_token;
+    if (!token) return;
+    setBusyRideId(rideId);
+    try {
+      const res = await fetch(`${API_URL}/api/rides/${encodeURIComponent(rideId)}/passenger-accept`, {
+        method: 'PATCH',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const json = await res.json().catch(() => ({}));
+      if (res.ok) {
+        toast.success('Contraoferta aceptada', 'Comparte tu PIN de 4 dígitos al conductor al abordar.');
+        await loadRides();
+      } else {
+        toast.error('No se pudo aceptar', json.error || 'Intenta nuevamente.');
+      }
+    } finally {
+      setBusyRideId(null);
+    }
+  };
+
+  const handleStartRideWithPin = async (rideId: string) => {
+    const pin = (pinInputs[rideId] || '').trim();
+    if (!/^\d{4}$/.test(pin)) {
+      toast.error('PIN inválido', 'Ingresa el código de 4 dígitos que te dicte el pasajero.');
+      return;
+    }
+    const { data } = await supabase.auth.getSession();
+    const token = data.session?.access_token;
+    if (!token) return;
+    setBusyRideId(rideId);
+    try {
+      const res = await fetch(`${API_URL}/api/rides/${encodeURIComponent(rideId)}/start`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ pin }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (res.ok) {
+        toast.success('¡Carrera iniciada!', 'PIN verificado y constancia enviada a ambos correos.');
+        await loadRides();
+      } else {
+        toast.error('PIN rechazado', json.error || 'Verifica el PIN con el pasajero.');
+      }
+    } finally {
+      setBusyRideId(null);
+    }
+  };
+
+  const handleCompleteRide = async (rideId: string) => {
+    const { data } = await supabase.auth.getSession();
+    const token = data.session?.access_token;
+    if (!token) return;
+    setBusyRideId(rideId);
+    try {
+      const res = await fetch(`${API_URL}/api/rides/${encodeURIComponent(rideId)}/complete`, {
+        method: 'PATCH',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const json = await res.json().catch(() => ({}));
+      if (res.ok) {
+        toast.success('Carrera finalizada', 'Enviamos el comprobante oficial a ambos correos.');
+        await loadRides();
+      } else {
+        toast.error('No se pudo finalizar', json.error || 'Intenta nuevamente.');
+      }
+    } finally {
+      setBusyRideId(null);
     }
   };
 
@@ -474,14 +586,20 @@ export default function ActiveRidesModal({
                       </div>
                       <span
                         className={`px-2.5 py-1 rounded-lg text-xs font-bold shrink-0 ${
-                          ride.status === 'ACEPTADO'
+                          ride.status === 'COMPLETADO'
+                            ? 'bg-emerald-600 text-white'
+                            : ride.status === 'EN_CURSO'
+                            ? 'bg-blue-600 text-white'
+                            : ride.status === 'ACEPTADO'
                             ? 'bg-brand text-white'
                             : ride.status === 'CONTRAOFERTA'
                             ? 'bg-amberway/20 text-amberway'
+                            : ride.status === 'CANCELADO' || ride.status === 'RECHAZADO'
+                            ? 'bg-red-500/15 text-red-600'
                             : 'bg-surface border border-line text-muted'
                         }`}
                       >
-                        {ride.status}
+                        {ride.status.replace('_', ' ')}
                       </span>
                     </div>
 
@@ -494,18 +612,53 @@ export default function ActiveRidesModal({
                       </div>
                     )}
 
-                    <div className="p-3 rounded-xl bg-surface border border-line flex items-center justify-between">
-                      <div className="flex items-center gap-2 text-sm font-medium text-ink">
-                        <ShieldCheck className="w-5 h-5 text-brand" />
-                        <span>PIN de abordaje</span>
+                    {(ride.status === 'PENDIENTE' || ride.status === 'CONTRAOFERTA' || ride.status === 'ACEPTADO' || ride.status === 'EN_CURSO') && (
+                      <div className="p-3 rounded-xl bg-surface border border-line flex items-center justify-between">
+                        <div className="flex items-center gap-2 text-sm font-medium text-ink">
+                          <ShieldCheck className="w-5 h-5 text-brand" />
+                          <span>PIN de abordaje seguro</span>
+                        </div>
+                        <span className="font-mono text-xl font-extrabold tracking-widest text-brand">
+                          {ride.security_pin}
+                        </span>
                       </div>
-                      <span className="font-mono text-xl font-extrabold tracking-widest text-brand">
-                        {ride.security_pin}
-                      </span>
-                    </div>
+                    )}
 
-                    <div className="flex gap-2">
-                      {ride.driver_id && onOpenDirectChat && (
+                    {ride.status === 'COMPLETADO' && (
+                      <div className="px-3 py-2 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-xs font-semibold text-emerald-700 flex items-center gap-2">
+                        <MailCheck className="w-4 h-4 shrink-0" />
+                        Viaje finalizado. Comprobante enviado a tu correo electrónico.
+                      </div>
+                    )}
+
+                    {ride.status === 'CANCELADO' && ride.cancel_reason && (
+                      <div className="text-xs text-red-600 font-medium">Motivo: {ride.cancel_reason}</div>
+                    )}
+
+                    <div className="flex flex-wrap gap-2">
+                      {ride.status === 'CONTRAOFERTA' && (
+                        <button
+                          type="button"
+                          disabled={busyRideId === ride.id}
+                          onClick={() => handlePassengerAcceptCounter(ride.id)}
+                          className="flex-1 h-10 rounded-xl bg-brand text-white text-xs font-semibold flex items-center justify-center gap-1.5 disabled:opacity-50"
+                        >
+                          <Check className="w-4 h-4" />
+                          Aceptar S/ {Number(ride.driver_fare || ride.proposed_fare).toFixed(2)}
+                        </button>
+                      )}
+                      {ride.status === 'EN_CURSO' && (
+                        <button
+                          type="button"
+                          disabled={busyRideId === ride.id}
+                          onClick={() => handleCompleteRide(ride.id)}
+                          className="flex-1 h-10 rounded-xl bg-emerald-600 text-white text-xs font-semibold flex items-center justify-center gap-1.5 disabled:opacity-50"
+                        >
+                          <CheckCircle2 className="w-4 h-4" />
+                          Finalizar viaje seguro
+                        </button>
+                      )}
+                      {ride.driver_id && onOpenDirectChat && ['PENDIENTE', 'CONTRAOFERTA', 'ACEPTADO', 'EN_CURSO'].includes(ride.status) && (
                         <button
                           type="button"
                           onClick={() => {
@@ -515,17 +668,18 @@ export default function ActiveRidesModal({
                               userName: ride.driver_name || 'Conductor',
                             });
                           }}
-                          className="flex-1 h-10 rounded-xl bg-brand text-white text-xs font-semibold flex items-center justify-center gap-1.5"
+                          className="flex-1 h-10 rounded-xl bg-subtle border border-line text-ink text-xs font-semibold flex items-center justify-center gap-1.5"
                         >
-                          <MessageSquare className="w-4 h-4" />
-                          Chat con conductor
+                          <MessageSquare className="w-4 h-4 text-brand" />
+                          Chat 1-a-1
                         </button>
                       )}
-                      {ride.status === 'PENDIENTE' && (
+                      {['PENDIENTE', 'CONTRAOFERTA', 'ACEPTADO'].includes(ride.status) && (
                         <button
                           type="button"
+                          disabled={busyRideId === ride.id}
                           onClick={() => handleCancelRide(ride.id)}
-                          className="h-10 px-4 rounded-xl border border-line bg-surface text-xs font-semibold text-red-600 flex items-center gap-1.5"
+                          className="h-10 px-4 rounded-xl border border-red-300 bg-red-50 text-xs font-semibold text-red-700 flex items-center gap-1.5 disabled:opacity-50"
                         >
                           <Trash2 className="w-4 h-4" />
                           Cancelar
@@ -569,80 +723,219 @@ export default function ActiveRidesModal({
                           <div className="text-xs text-muted mt-1 italic">&ldquo;{ride.notes}&rdquo;</div>
                         )}
                       </div>
-                      <span className="px-2.5 py-1 rounded-lg bg-amberway/15 text-amberway text-xs font-bold shrink-0">
-                        {ride.status}
+                      <span
+                        className={`px-2.5 py-1 rounded-lg text-xs font-bold shrink-0 ${
+                          ride.status === 'COMPLETADO'
+                            ? 'bg-emerald-600 text-white'
+                            : ride.status === 'EN_CURSO'
+                            ? 'bg-blue-600 text-white'
+                            : ride.status === 'ACEPTADO'
+                            ? 'bg-brand text-white'
+                            : ride.status === 'CANCELADO' || ride.status === 'RECHAZADO'
+                            ? 'bg-red-500/15 text-red-600'
+                            : 'bg-amberway/15 text-amberway'
+                        }`}
+                      >
+                        {ride.status.replace('_', ' ')}
                       </span>
                     </div>
 
-                    {/* Respuestas rápidas preestablecidas del conductor */}
-                    <div className="flex flex-wrap gap-1.5">
-                      {QUICK_DRIVER_REPLIES.map((reply) => (
-                        <button
-                          key={reply}
-                          type="button"
-                          onClick={() => handleDriverRespond(ride.id, 'ACEPTADO', reply)}
-                          className="h-8 px-3 rounded-full bg-subtle hover:bg-brand/10 border border-line text-xs font-semibold text-ink"
-                        >
-                          {reply}
-                        </button>
-                      ))}
-                    </div>
+                    {/* Acciones según estado exacto del ciclo 1-a-1 */}
+                    {ride.status === 'PENDIENTE' && (
+                      <>
+                        <div className="flex flex-wrap gap-1.5">
+                          {QUICK_DRIVER_REPLIES.map((reply) => (
+                            <button
+                              key={reply}
+                              type="button"
+                              onClick={() => handleDriverRespond(ride.id, 'ACEPTADO', reply)}
+                              className="h-8 px-3 rounded-full bg-subtle hover:bg-brand/10 border border-line text-xs font-semibold text-ink"
+                            >
+                              {reply}
+                            </button>
+                          ))}
+                        </div>
+                        <div className="grid grid-cols-3 gap-2">
+                          <button
+                            type="button"
+                            onClick={() => handleDriverRespond(ride.id, 'ACEPTADO', 'Aceptado, voy en camino')}
+                            className="h-10 rounded-xl bg-brand hover:bg-brand-hover text-white text-xs font-semibold flex items-center justify-center gap-1"
+                          >
+                            <Check className="w-4 h-4" />
+                            Aceptar
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDriverRespond(ride.id, 'RECHAZADO', 'No disponible en este momento')}
+                            className="h-10 rounded-xl border border-red-300 bg-red-50 text-red-700 text-xs font-semibold flex items-center justify-center gap-1"
+                          >
+                            <XCircle className="w-4 h-4" />
+                            Rechazar
+                          </button>
+                          {onOpenDirectChat && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onClose();
+                                onOpenDirectChat({ userId: ride.passenger_id, userName: ride.passenger_name });
+                              }}
+                              className="h-10 rounded-xl bg-subtle border border-line text-ink text-xs font-semibold flex items-center justify-center gap-1"
+                            >
+                              <MessageSquare className="w-4 h-4 text-brand" />
+                              Chat
+                            </button>
+                          )}
+                        </div>
+                        <div className="flex gap-2">
+                          <input
+                            type="number"
+                            step="0.50"
+                            min="1"
+                            value={counterPrices[ride.id] || ''}
+                            onChange={(e) =>
+                              setCounterPrices((prev) => ({ ...prev, [ride.id]: e.target.value }))
+                            }
+                            placeholder="Contraoferta S/"
+                            className="flex-1 h-10 px-3 rounded-xl bg-subtle/60 border border-line font-mono text-sm text-ink"
+                          />
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleDriverRespond(
+                                ride.id,
+                                'CONTRAOFERTA',
+                                `Propongo S/ ${counterPrices[ride.id] || ride.proposed_fare} por el servicio`
+                              )
+                            }
+                            className="h-10 px-3.5 rounded-xl bg-amberway text-white text-xs font-semibold shrink-0"
+                          >
+                            Contraofertar
+                          </button>
+                        </div>
+                      </>
+                    )}
 
-                    {/* Aceptar / Contraofertar / Chat directo */}
-                    <div className="grid grid-cols-2 gap-2">
-                      <button
-                        type="button"
-                        onClick={() => handleDriverRespond(ride.id, 'ACEPTADO', 'Aceptado, voy en camino')}
-                        className="h-10 rounded-xl bg-brand hover:bg-brand-hover text-white text-xs font-semibold flex items-center justify-center gap-1.5"
-                      >
-                        <Check className="w-4 h-4" />
-                        Aceptar S/ {Number(ride.proposed_fare).toFixed(2)}
-                      </button>
-                      {onOpenDirectChat && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            onClose();
-                            onOpenDirectChat({
-                              userId: ride.passenger_id,
-                              userName: ride.passenger_name,
-                            });
-                          }}
-                          className="h-10 rounded-xl bg-subtle border border-line text-ink text-xs font-semibold flex items-center justify-center gap-1.5"
-                        >
-                          <MessageSquare className="w-4 h-4 text-brand" />
-                          Chat interno
-                        </button>
-                      )}
-                    </div>
+                    {ride.status === 'CONTRAOFERTA' && (
+                      <div className="flex items-center justify-between gap-2 pt-1">
+                        <span className="text-xs text-muted">Esperando que el pasajero acepte S/ {Number(ride.driver_fare || ride.proposed_fare).toFixed(2)}…</span>
+                        <div className="flex gap-2">
+                          {onOpenDirectChat && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onClose();
+                                onOpenDirectChat({ userId: ride.passenger_id, userName: ride.passenger_name });
+                              }}
+                              className="h-9 px-3 rounded-xl bg-subtle border border-line text-xs font-semibold text-ink"
+                            >
+                              Chat
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            disabled={busyRideId === ride.id}
+                            onClick={() => handleCancelRide(ride.id)}
+                            className="h-9 px-3 rounded-xl border border-red-300 bg-red-50 text-xs font-semibold text-red-700"
+                          >
+                            Cancelar
+                          </button>
+                        </div>
+                      </div>
+                    )}
 
-                    {/* Contraoferta rápida */}
-                    <div className="flex gap-2">
-                      <input
-                        type="number"
-                        step="0.50"
-                        min="1"
-                        value={counterPrices[ride.id] || ''}
-                        onChange={(e) =>
-                          setCounterPrices((prev) => ({ ...prev, [ride.id]: e.target.value }))
-                        }
-                        placeholder="Contraoferta S/ (opcional)"
-                        className="flex-1 h-10 px-3 rounded-xl bg-subtle/60 border border-line font-mono text-sm text-ink"
-                      />
-                      <button
-                        type="button"
-                        onClick={() =>
-                          handleDriverRespond(
-                            ride.id,
-                            'CONTRAOFERTA',
-                            `Propongo S/ ${counterPrices[ride.id] || ride.proposed_fare} por el servicio`
-                          )
-                        }
-                        className="h-10 px-3.5 rounded-xl bg-amberway text-white text-xs font-semibold shrink-0"
-                      >
-                        Contraofertar
-                      </button>
-                    </div>
+                    {ride.status === 'ACEPTADO' && (
+                      <div className="space-y-2.5 pt-1">
+                        <div className="p-3 rounded-xl bg-brand/5 border border-brand/30 space-y-2">
+                          <div className="text-xs font-bold text-brand">
+                            Inicio seguro: pide el PIN de 4 dígitos al pasajero al abordar
+                          </div>
+                          <div className="flex gap-2">
+                            <input
+                              type="text"
+                              inputMode="numeric"
+                              maxLength={4}
+                              value={pinInputs[ride.id] || ''}
+                              onChange={(e) =>
+                                setPinInputs((prev) => ({ ...prev, [ride.id]: e.target.value.replace(/\D/g, '') }))
+                              }
+                              placeholder="PIN 4 dígitos"
+                              className="w-36 h-10 px-3 rounded-xl bg-surface border border-line font-mono text-base font-bold tracking-widest text-center text-ink"
+                            />
+                            <button
+                              type="button"
+                              disabled={busyRideId === ride.id}
+                              onClick={() => handleStartRideWithPin(ride.id)}
+                              className="flex-1 h-10 rounded-xl bg-brand hover:bg-brand-hover text-white text-xs font-semibold flex items-center justify-center gap-1.5 disabled:opacity-50"
+                            >
+                              <Play className="w-4 h-4" />
+                              Iniciar carrera segura
+                            </button>
+                          </div>
+                        </div>
+                        <div className="flex gap-2">
+                          {onOpenDirectChat && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onClose();
+                                onOpenDirectChat({ userId: ride.passenger_id, userName: ride.passenger_name });
+                              }}
+                              className="flex-1 h-9 rounded-xl bg-subtle border border-line text-xs font-semibold text-ink flex items-center justify-center gap-1.5"
+                            >
+                              <MessageSquare className="w-4 h-4 text-brand" />
+                              Chat 1-a-1
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            disabled={busyRideId === ride.id}
+                            onClick={() => handleCancelRide(ride.id)}
+                            className="h-9 px-3.5 rounded-xl border border-red-300 bg-red-50 text-xs font-semibold text-red-700 flex items-center gap-1"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            Cancelar
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {ride.status === 'EN_CURSO' && (
+                      <div className="space-y-2 pt-1">
+                        <div className="px-3 py-2 rounded-xl bg-blue-500/10 border border-blue-500/30 text-xs font-semibold text-blue-700">
+                          Carrera en curso · PIN verificado · Constancia enviada por correo
+                        </div>
+                        <div className="flex gap-2">
+                          <button
+                            type="button"
+                            disabled={busyRideId === ride.id}
+                            onClick={() => handleCompleteRide(ride.id)}
+                            className="flex-1 h-10 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold flex items-center justify-center gap-1.5 disabled:opacity-50"
+                          >
+                            <CheckCircle2 className="w-4 h-4" />
+                            Finalizar y enviar comprobante
+                          </button>
+                          {onOpenDirectChat && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onClose();
+                                onOpenDirectChat({ userId: ride.passenger_id, userName: ride.passenger_name });
+                              }}
+                              className="h-10 px-3.5 rounded-xl bg-subtle border border-line text-xs font-semibold text-ink"
+                            >
+                              Chat
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    )}
+
+                    {ride.status === 'COMPLETADO' && (
+                      <div className="px-3 py-2 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-xs font-semibold text-emerald-700 flex items-center gap-2">
+                        <MailCheck className="w-4 h-4 shrink-0" />
+                        Carrera finalizada. Comprobante enviado a ambos correos.
+                      </div>
+                    )}
                   </div>
                 ))
               )}
